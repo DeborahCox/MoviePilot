@@ -17,6 +17,7 @@ from app.runtime.log import logger
 from app.schemas.mediaserver import (
     MediaServerBrowseItem,
     MediaServerBrowsePage,
+    MediaServerChapter,
     MediaServerFilterOptions,
     MediaServerItemDetail,
     MediaServerMediaSource,
@@ -466,7 +467,7 @@ def plex_item_detail(
         lookup: Any = int(item_id) if str(item_id).isdigit() else item_id
         item = plex.fetchItem(lookup)
         if hasattr(item, "reload"):
-            item.reload()
+            item.reload(includeChapters=1)
     except Exception as err:
         logger.error(f"获取 Plex 详情 {item_id} 失败：{err}")
         return None
@@ -510,6 +511,11 @@ def plex_item_detail(
         season_count=getattr(item, "childCount", None) if base.item_type == "Series" else None,
         episode_count=getattr(item, "leafCount", None) if base.item_type in {"Series", "Season"} else None,
         media_sources=sources,
+        chapters=MediaServerChapter.from_entries(
+            [(getattr(chapter, "start", None), getattr(chapter, "title", None))
+             for chapter in (getattr(item, "chapters", None) or [])],
+            duration_ms=base.duration_ms,
+        ),
         ratings=_build_plex_ratings(item, guids),
         play_url=play_url_builder(str(getattr(item, "key", "") or item_id)) if play_url_builder else None,
         can_play=base.item_type in {"Movie", "Episode", "Audio"} or bool(sources),
@@ -796,6 +802,35 @@ def plex_report_progress_detail(
     except Exception as err:
         logger.debug(f"直调 Plex timeline 回传播放进度失败：{err}")
         return {"reported": False, "mode": "session", "started_sent": False, "scrobbled": scrobbled, "token_invalid": False}
+
+
+def plex_set_played(host: str, user_token: str, item_id: str, *, played: bool) -> bool:
+    """
+    使用个人绑定令牌调用 Plex 已播放或取消已播放接口，不回退管理员令牌。
+
+    :param host: 已配置的 Plex 根地址
+    :param user_token: 当前用户绑定的个人令牌
+    :param item_id: Plex 媒体条目标识
+    :param played: True 标记已播放，False 取消已播放
+    :return: Plex 明确确认写入时为 True
+    """
+    if not host or not user_token or not item_id:
+        return False
+    response = None
+    try:
+        action = "scrobble" if played else "unscrobble"
+        response = RequestUtils(headers={"X-Plex-Token": user_token}, timeout=15).get_res(
+            f"{host.rstrip('/')}/:/{action}",
+            params={"identifier": "com.plexapp.plugins.library", "key": item_id},
+            allow_redirects=False,
+        )
+        return response is not None and response.status_code in {200, 204}
+    except Exception as err:
+        logger.warning(f"修改 Plex 已播放状态失败：{type(err).__name__}")
+        return False
+    finally:
+        if response is not None:
+            response.close()
 
 
 def plex_report_progress(
