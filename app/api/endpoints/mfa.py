@@ -13,6 +13,7 @@ from pydantic import Field as _Field
 
 from app.adapters.web.security.access import set_or_refresh_resource_token_cookie
 from app.api.dependencies.auth import (
+    get_current_active_superuser,
     get_current_active_user,
     get_current_active_user_async,
     get_passkey_service,
@@ -46,6 +47,7 @@ from app.application.security.user import (
 )
 from app.runtime.log import logger
 from app.schemas.common import JsonData as _SchemaJsonData
+from app.schemas.mfa import NativePasskeyInstanceSetup as _SchemaNativePasskeyInstanceSetup
 from app.schemas.mfa import NativePasskeyStatusData as _SchemaNativePasskeyStatusData
 from app.schemas.mfa import OtpGenerateData as _SchemaOtpGenerateData
 from app.schemas.mfa import PasskeyInfo as _SchemaPasskeyInfo
@@ -546,16 +548,46 @@ def passkey_authenticate_finish(
 def native_passkey_status(
     platform: NativePasskeyPlatform,
     service: PasskeyService = Depends(get_passkey_service),
+    instance_url: Optional[str] = None,
 ) -> Any:
     """
-    返回平台 Origin 配置与本实例原生凭据可用状态，不返回任何凭据资料。
+    返回平台 Origin 配置、实例入口核验结果与本实例原生凭据可用状态，不返回任何凭据资料。
     """
-    available = bool(PassKeyHelper.get_native_origins(platform)) and bool(PassKeyHelper.native_instance_urls())
+    reason = PassKeyHelper.native_status_reason(platform, instance_url=instance_url)
+    available = reason is None
     enabled = available and bool(_native_credentials(service.list()))
     return _SchemaResponse(
         success=True,
-        data={"available": available, "enabled": enabled},
+        data={"available": available, "enabled": enabled, "reason": reason},
     )
+
+
+@router.post(
+    "/passkey/native/instance",
+    summary="确认当前原生通行密钥实例入口",
+    response_model=_SchemaResponse[_SchemaNativePasskeyStatusData],
+)
+def confirm_native_passkey_instance(
+    request: _SchemaNativePasskeyInstanceSetup,
+    _: ApiPrincipal = Depends(get_current_active_superuser),
+    service: PasskeyService = Depends(get_passkey_service),
+) -> Any:
+    """
+    仅允许已认证管理员明确添加当前地址，不信任匿名 Host 或自动扩大白名单。
+
+    :param request: 当前平台与管理员确认的完整实例地址
+    :param _: 由鉴权依赖验证的管理员身份
+    :param service: 当前业务实例的通行密钥服务
+    :return: 确认后的原生通行密钥状态
+    :raises HTTPException: 平台被禁用、地址无效或允许入口已达上限
+    """
+    if not PassKeyHelper.get_native_origins(request.platform):
+        raise HTTPException(status_code=400, detail="当前平台尚未启用原生通行密钥")
+    try:
+        PassKeyHelper.confirm_native_instance_url(request.instance_url)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return native_passkey_status(request.platform, service, instance_url=request.instance_url)
 
 
 @router.post(

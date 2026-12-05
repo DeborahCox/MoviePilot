@@ -31,7 +31,6 @@ from app.application.transfer.execution import (
     build_transfer_overwrite_paths,
 )
 from app.application.transfer.workflow import (
-    TRANSFER_PLAN_CHECKPOINT_VERSION,
     TransferPlanCheckpoint,
     TransferPlanItem,
     TransferPlanningInput,
@@ -58,6 +57,11 @@ from app.schemas.transfer import TransferInfo
 from app.schemas.types import ChainEventType, MediaType
 
 _MEDIA_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+# 仅匹配单一且无范围后缀的标准 SxxEyy 季集标记，供 latest 旧版本扫描快速跳过无关集号。
+_EXPLICIT_SINGLE_SE_RE = re.compile(
+    r"(?:^|[\s.\-_\[【(（])S(\d{1,3})E(\d{1,4})(?!\s*-?\s*E\d)(?=$|[\s.\-_\]】)）])",
+    re.IGNORECASE | re.ASCII,
+)
 
 
 class TransHandler:
@@ -850,6 +854,18 @@ class TransHandler:
         return FileItem.model_validate(payload) if isinstance(payload, dict) else None
 
     @staticmethod
+    def __assert_storage_identity(expected: FileItem, current: Optional[FileItem]) -> None:
+        """
+        核对同一路径账号查询，空结果交由原有存在性规则处理。
+
+        :param expected: 已冻结的同账号、同路径文件项
+        :param current: 本次严格查询结果
+        :raises TransferExecutionConflictError: 适配器回传了其它账号或路径
+        """
+        if current is not None and (current.storage != expected.storage or current.path != expected.path):
+            raise TransferExecutionConflictError(f"文件 {expected.path} 的存储身份已变化，禁止清理")
+
+    @staticmethod
     def __assert_file_identity(expected: FileItem, current: Optional[FileItem]) -> None:
         """
         清理前比对冻结文件的大小、类型及可用身份；证据不足时保留文件。
@@ -939,7 +955,9 @@ class TransHandler:
         return expected.model_copy(update={"change_time_ns": receipt.change_time_ns})
 
     @staticmethod
-    def __restore_move_target_identity(source: FileItem, target: FileItem) -> FileItem:
+    def __restore_move_target_identity(
+        source: FileItem, target: FileItem, *, target_type: Optional[str] = None,
+    ) -> FileItem:
         """
         恢复旧版 115 秒传回执的精确大小，保留原文件 ID 和持久账本不变。
 
@@ -948,13 +966,27 @@ class TransHandler:
 
         :param source: 上传前冻结的本地源文件
         :param target: 已持久成功的上传回执，旧版本可能记录舍入后的显示大小
+        :param target_type: 实际绑定适配器的提供方类型；旧调用省略时保留字面引用语义
         :return: 用于严格核验和结算的目标身份；证据不完整或其它存储沿用原值
         """
-        if (source.storage == "local" and target.storage == "u115"
+        if (source.storage == "local" and (target_type or target.storage) == "u115"
                 and source.type == target.type == "file" and target.fileid
                 and source.size is not None and target.size is not None):
             return target.model_copy(update={"size": source.size})
         return target
+
+    @staticmethod
+    def __storage_type(storage: str, operator: StorageBase) -> str:
+        """
+        从已绑定适配器读取提供方语义，未声明 schema 的旧适配器保留字面类型。
+
+        :param storage: 当前操作的精确存储引用
+        :param operator: 选定账号的运行期适配器
+        :return: 仅接受字符串或枚举值的提供方类型，不接受模拟对象等任意真值
+        """
+        schema = getattr(operator, "schema", None)
+        value = getattr(schema, "value", schema)
+        return value if isinstance(value, str) and value else storage
 
     @classmethod
     def __observe_safe_delete(
@@ -1128,7 +1160,10 @@ class TransHandler:
             return TransHandler.__observe_intermediate_move(fileitem, target_oper, target_file, evidence)
         # 115 盘内操作包含复制/移动及改名。最终路径缺失不能排除中间副本已产生，
         # 包括旧版适配器留下的原名或编号副本，禁止据此自动重复复制。
-        if fileitem.storage == target_storage == "u115":
+        # 跨账号中转上传同样可能成功但索引不可见，不能据缺失最终路径重放。
+        if ((fileitem.storage == target_storage
+             and TransHandler.__storage_type(target_storage, target_oper) == "u115")
+                or (fileitem.storage != target_storage and fileitem.storage != "local" and target_storage != "local")):
             return TransferOperationObservation(
                 state=TransferOperationObservationState.UNKNOWN,
                 evidence=evidence,
@@ -1338,7 +1373,9 @@ class TransHandler:
                     moved=new_item, target=target_file,
                 )
             return new_item, str(materialized.payload.get("message") or "")
-        new_item = cls.__restore_move_target_identity(fileitem, new_item)
+        new_item = cls.__restore_move_target_identity(
+            fileitem, new_item, target_type=cls.__storage_type(target_storage, target_oper),
+        )
 
         def execute_source_delete() -> TransferStepResult:
             """
@@ -1346,6 +1383,7 @@ class TransHandler:
             """
             confirm_materialized_target()
             current_source = source_oper.get_item_strict(source_path)
+            cls.__assert_storage_identity(fileitem, current_source)
             if current_source is not None:
                 cls.__assert_file_identity(fileitem, current_source)
             if current_source is not None and not source_oper.delete(current_source):
@@ -1359,7 +1397,9 @@ class TransHandler:
             """
             删除跨存储移动源前核对当前目标仍与持久落地结果一致。
             """
-            cls.__assert_file_identity(new_item, target_oper.get_item_strict(target_file))
+            current_target = target_oper.get_item_strict(target_file)
+            cls.__assert_storage_identity(new_item, current_target)
+            cls.__assert_file_identity(new_item, current_target)
 
         cls.__run_persisted_step(
             step_runner,
@@ -2189,7 +2229,7 @@ class TransHandler:
             target_file=Path(planned_item.target_path),
             transfer_type=transfer_type,
             over_flag=over_flag,
-            allow_rename_move=checkpoint.schema_version == TRANSFER_PLAN_CHECKPOINT_VERSION,
+            allow_rename_move=checkpoint.allows_native_move(planned_item.target_storage),
         )
         if not new_item:
             return None, TransferInfo(
@@ -2483,7 +2523,7 @@ class TransHandler:
                 target_file=target_file,
                 transfer_type=transfer_type,
                 over_flag=over_flag,
-                allow_rename_move=checkpoint.schema_version == TRANSFER_PLAN_CHECKPOINT_VERSION,
+                allow_rename_move=checkpoint.allows_native_move(target_storage),
             )
             if new_item:
                 self.__update_result(
@@ -2649,6 +2689,95 @@ class TransHandler:
         return None, f"不支持的整理方式：{transfer_type}"
 
     @staticmethod
+    def __copy_between_remote_storages(
+        *, fileitem: FileItem, target_storage: str, source_oper: StorageBase,
+        target_oper: StorageBase, target_file: Path,
+    ) -> Tuple[Optional[FileItem], str]:
+        """
+        经任务私有本地目录复制远端文件，严格核验源、下载文件和已上传目标。
+
+        :param fileitem: 冻结源文件身份，必须有精确大小
+        :param target_storage: 独立目标账号的稳定引用
+        :param source_oper: 已绑定源账号的适配器
+        :param target_oper: 已绑定目标账号的适配器
+        :param target_file: 冻结目标完整路径
+        :return: 严格查询的目标回执及错误信息；不删除任何远端源文件
+        :raises StorageQueryError: 缺少必要凭据或下载路径逃离本任务目录
+        :raises TransferExecutionConflictError: 源变化或目标内容身份无法核验
+        """
+        if fileitem.type != "file" or not fileitem.path or fileitem.size is None or fileitem.size < 0:
+            raise StorageQueryError(f"文件 {fileitem.path} 缺少跨存储复制所需的文件大小")
+        source_path = Path(fileitem.path)
+
+        def confirm_source() -> None:
+            """
+            下载前后都核验冻结账号和源身份，防止将已替换文件上传为原任务。
+            """
+            current = source_oper.get_item_strict(source_path)
+            if current is not None and (current.storage != fileitem.storage or current.path != fileitem.path):
+                raise TransferExecutionConflictError(f"文件 {fileitem.path} 的存储身份已变化，禁止复制")
+            TransHandler.__assert_file_identity(fileitem, current)
+
+        confirm_source()
+        temp_root = Path(get_runtime_setting("TEMP_PATH"))
+        temp_root.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix="mp-storage-copy-", dir=temp_root) as temporary:
+            own_root = Path(temporary).resolve()
+            downloaded = source_oper.download(fileitem=fileitem.model_copy(deep=True), path=own_root)
+            if not downloaded:
+                return None, f"{fileitem.path} {fileitem.storage} 下载失败"
+            local_path = Path(downloaded)
+            resolved = local_path.resolve(strict=True)
+            if local_path.is_symlink() or not resolved.is_relative_to(own_root) or not resolved.is_file():
+                raise StorageQueryError(f"文件 {fileitem.path} 的下载结果不属于当前整理临时目录")
+            if resolved.stat().st_size != fileitem.size:
+                raise TransferExecutionConflictError(f"文件 {fileitem.path} 下载后的大小不一致，禁止上传")
+            confirm_source()
+            folder = target_oper.get_folder(target_file.parent)
+            if folder is None or folder.storage != target_storage:
+                return None, f"【{target_storage}】{target_file.parent} 目录获取失败"
+            uploaded = target_oper.upload(folder, resolved, target_file.name)
+            if uploaded is None:
+                return None, f"{fileitem.path} 上传 {target_storage} 失败"
+            current_target = target_oper.get_item_strict(target_file)
+            if (current_target is None or current_target.storage != target_storage
+                    or current_target.path != target_file.as_posix() or current_target.type != "file"
+                    or current_target.size != fileitem.size or uploaded.storage != target_storage
+                    or uploaded.path != target_file.as_posix()
+                    or (uploaded.fileid and uploaded.fileid != current_target.fileid)):
+                raise TransferExecutionConflictError(f"目标文件 {target_file} 上传后的身份无法确认，保留源文件")
+            return current_target, ""
+
+    @staticmethod
+    def __transfer_between_remote_storages(
+        *, fileitem: FileItem, target_storage: str, source_oper: StorageBase,
+        target_oper: StorageBase, target_file: Path, transfer_type: str,
+    ) -> Tuple[Optional[FileItem], str]:
+        """
+        将跨账号 move 拆成安全复制及独立删除，拒绝跨账号链接方式。
+
+        :param fileitem: 冻结源文件项
+        :param target_storage: 目标账号引用
+        :param source_oper: 源账号适配器
+        :param target_oper: 目标账号适配器
+        :param target_file: 最终目标路径
+        :param transfer_type: 本次转移方式
+        :return: 严格目标回执和提示
+        """
+        if transfer_type == "move":
+            return TransHandler.__execute_transfer_with_steps(
+                step_runner=None, source_fileitem=fileitem.model_dump(mode="json"),
+                target_storage=target_storage, source_oper=source_oper, target_oper=target_oper,
+                target_file=target_file, transfer_type=transfer_type,
+            )
+        if transfer_type != "copy":
+            return None, f"不支持 {fileitem.storage} 到 {target_storage} 的 {transfer_type} 文件整理"
+        return TransHandler.__copy_between_remote_storages(
+            fileitem=fileitem, target_storage=target_storage, source_oper=source_oper,
+            target_oper=target_oper, target_file=target_file,
+        )
+
+    @staticmethod
     def __transfer_command(
         fileitem: FileItem,
         target_storage: str,
@@ -2660,7 +2789,7 @@ class TransHandler:
         """
         执行单文件存储操作，按本地与远端组合选择传输路径。
 
-        不同远端存储之间不支持直接整理。远端元数据延迟可见时可按目标路径合成结果。
+        不同远端账号经独立本地目录中转，并严格确认目标；同账号保留提供方原生操作。
         兼容的本地到远端 move 分支不检查源删除返回值；持久任务在上层拆分目标落地与源删除。
 
         :param fileitem: 源文件项及所属存储
@@ -2731,7 +2860,10 @@ class TransHandler:
             and fileitem.storage != "local"
             and target_storage != "local"
         ):
-            return None, f"不支持 {fileitem.storage} 到 {target_storage} 的文件整理"
+            return TransHandler.__transfer_between_remote_storages(
+                fileitem=fileitem, target_storage=target_storage, source_oper=source_oper,
+                target_oper=target_oper, target_file=target_file, transfer_type=transfer_type,
+            )
 
         if fileitem.storage == "local" and target_storage == "local":
             state, error = TransHandler.__transfer_local_to_local(
@@ -3021,7 +3153,121 @@ class TransHandler:
         return naming_context
 
     @staticmethod
+    def _single_episode_key(target_meta: MetaBase) -> Optional[tuple[int, int]]:
+        """
+        提取无范围后缀的单集季集二元组；多集或非剧集返回 None。
+        """
+        if (
+            target_meta.begin_season is None
+            or target_meta.begin_episode is None
+            or target_meta.end_season is not None
+            or target_meta.end_episode is not None
+        ):
+            return None
+        return (target_meta.begin_season, target_meta.begin_episode)
+
+    @staticmethod
+    def _fast_path_stem(path_str: str) -> str:
+        """
+        纯字符串提取路径不含后缀的文件名，语义与 ``PurePosixPath.stem`` 一致，避免在热循环中构造 ``Path``。
+        """
+        slash = path_str.rfind("/")
+        bslash = path_str.rfind("\\")
+        name = path_str[max(slash, bslash) + 1:] if (slash >= 0 or bslash >= 0) else path_str
+        dot = name.rfind(".")
+        if dot > 0 and name[:dot] != "." * dot:
+            return name[:dot]
+        return name
+
+    @staticmethod
+    def _can_skip_version_candidate_for_se(
+        target_se: tuple[int, int],
+        candidate_stem: str,
+    ) -> bool:
+        """
+        使用预提取的 ``(season, episode)`` 对候选文件名执行零列表分配的单集预检。
+        """
+        if "{[" in candidate_stem:
+            return False
+        first = _EXPLICIT_SINGLE_SE_RE.search(candidate_stem)
+        if first is None or _EXPLICIT_SINGLE_SE_RE.search(candidate_stem, first.end()) is not None:
+            return False
+        return (
+            int(first.group(1)) != target_se[0]
+            or int(first.group(2)) != target_se[1]
+        )
+
+    @classmethod
+    def _can_skip_version_candidate_by_name(
+        cls,
+        target_meta: MetaBase,
+        candidate_stem: str,
+    ) -> bool:
+        """
+        单集电视剧在目标同目录扫描旧版本时，用标准 SxxEyy 预检跳过明显不同季集的文件。
+
+        仅当目标与候选均为唯一、无多集范围、无显式 ``{[...]}`` 覆盖标签的单集季集，
+        且季号或集号不一致时返回 True；其他任何模糊形态一律回退完整 ``MetaInfoPath``。
+
+        :param target_meta: 本次入库目标文件的识别元数据
+        :param candidate_stem: 同目录候选文件不含后缀的文件名
+        :return: 是否可以安全跳过对该候选文件的完整路径识别
+        """
+        target_se = cls._single_episode_key(target_meta)
+        if target_se is None:
+            return False
+        return cls._can_skip_version_candidate_for_se(target_se, candidate_stem)
+
+    @classmethod
+    def _iter_matching_version_files(
+        cls,
+        media_files: list[FileItem],
+        path: Path,
+        meta: MetaBase,
+    ) -> list[FileItem]:
+        """
+        过滤同目录中与目标季集一致且分片标识不冲突的其他视频文件。
+
+        热循环内避免为被跳过的无关集号构造 ``Path`` 或拼接扩展名字符串，仅对通过预检的
+        少量候选构造 ``Path`` 并执行完整 ``MetaInfoPath`` 识别。
+        """
+        media_exts = frozenset(
+            ext.lstrip(".").lower() for ext in get_runtime_setting("RMT_MEDIAEXT")
+        )
+        target_se = cls._single_episode_key(meta)
+        target_str = str(path)
+        season = meta.season
+        episode = meta.episode
+        part = meta.part
+        matched: list[FileItem] = []
+        for media_file in media_files:
+            if media_file.type != "file" or not media_file.path or not media_file.extension:
+                continue
+            if media_file.path == target_str:
+                continue
+            # 当前只有视频文件需要保留最新版本，其余格式无需处理，以避免误删 (issue 5449)
+            if media_file.extension.lower() not in media_exts:
+                continue
+            if target_se is not None and cls._can_skip_version_candidate_for_se(
+                target_se,
+                cls._fast_path_stem(media_file.path),
+            ):
+                continue
+            media_path = Path(media_file.path)
+            if media_path == path:
+                continue
+            filemeta = MetaInfoPath(media_path)
+            if filemeta.season != season or filemeta.episode != episode:
+                continue
+            # 相同 Part 的文件才删除，避免误删多 Part 文件 (issue #5862)
+            if part and filemeta.part and filemeta.part != part:
+                continue
+            matched.append(media_file)
+        return matched
+
+    @classmethod
     def __find_version_files(
+            cls,
             storage_oper: StorageBase,
             path: Path,
     ) -> list[FileItem]:
@@ -3039,21 +3285,7 @@ class TransHandler:
         if not parent_item:
             return []
         media_files = storage_oper.list(parent_item) or []
-        result: list[FileItem] = []
-        for media_file in media_files:
-            if not media_file.path or not media_file.extension:
-                continue
-            media_path = Path(media_file.path)
-            if media_path == path or media_file.type != "file":
-                continue
-            if f".{media_file.extension.lower()}" not in get_runtime_setting('RMT_MEDIAEXT'):
-                continue
-            filemeta = MetaInfoPath(media_path)
-            if filemeta.season != meta.season or filemeta.episode != meta.episode:
-                continue
-            if meta.part and filemeta.part and filemeta.part != meta.part:
-                continue
-            result.append(media_file)
+        result = cls._iter_matching_version_files(media_files, path, meta)
         return sorted(result, key=lambda item: (item.path or "", item.fileid or ""))
 
     @classmethod
@@ -3145,8 +3377,8 @@ class TransHandler:
                 observe=observe_candidate,
             )
 
-    @staticmethod
-    def __delete_version_files(storage_oper: StorageBase, path: Path) -> bool:
+    @classmethod
+    def __delete_version_files(cls, storage_oper: StorageBase, path: Path) -> bool:
         """
         同步删除同目录中季集相同且分片标识不冲突的其他视频版本。
 
@@ -3159,9 +3391,6 @@ class TransHandler:
         if not storage_oper:
             return False
         meta = MetaInfoPath(path)
-        season = meta.season
-        episode = meta.episode
-        part = meta.part
         logger.warn(f"正在删除目标目录中其它版本的文件：{path.parent}")
         parent_item = storage_oper.get_item(path.parent)
         if not parent_item:
@@ -3171,23 +3400,7 @@ class TransHandler:
         if not media_files:
             logger.info(f"目录 {path.parent} 中没有文件")
             return False
-        for media_file in media_files:
-            if not media_file.path or not media_file.extension:
-                continue
-            media_path = Path(media_file.path)
-            if media_path == path:
-                continue
-            if media_file.type != "file":
-                continue
-            # 当前只有视频文件需要保留最新版本，其余格式无需处理，以避免误删 (issue 5449)
-            if f".{media_file.extension.lower()}" not in get_runtime_setting('RMT_MEDIAEXT'):
-                continue
-            filemeta = MetaInfoPath(media_path)
-            if filemeta.season != season or filemeta.episode != episode:
-                continue
-            # 相同 Part 的文件才删除，避免误删多 Part 文件 (issue #5862)
-            if part and filemeta.part and filemeta.part != part:
-                continue
+        for media_file in cls._iter_matching_version_files(media_files, path, meta):
             logger.info(f"正在删除文件：{media_file.name}")
             storage_oper.delete(media_file)
         return True

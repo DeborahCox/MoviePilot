@@ -614,6 +614,10 @@ class ConfigModel(BaseModel):
     SEARCH_MULTIPLE_NAME: bool = Field(default=False, description='搜索多个名称')
     MAX_SEARCH_NAME_LIMIT: int = Field(default=3, description='最大搜索名称数量')
     SEARCH_RESOURCE_PAGES: int = Field(default=1, description='搜索资源获取页数')
+    APP_RESOURCE_SEARCH_ENABLE: bool = Field(
+        default=True,
+        description='APP 是否开启资源搜索及站点相关功能；关闭后客户端隐藏站点、资源搜索、搜索设置与更多页下载入口',
+    )
 
     # 下载配置
     TORRENT_TAG: str = Field(default="MOVIEPILOT", description='种子标签')
@@ -820,11 +824,11 @@ class ConfigModel(BaseModel):
         description='原生 Passkey iOS 客户端允许的 WebAuthn Origin；逗号分隔用于签名身份轮换',
     )
     PASSKEY_NATIVE_ANDROID_ORIGIN: str = Field(
-        default='',
+        default='android:apk-key-hash:EMhXiAVptikj1He-2TWXkQOJ0ODMwVzfYSDteTSTSgw',
         description='原生 Passkey Android 客户端允许的 android:apk-key-hash Origin；逗号分隔用于签名身份轮换',
     )
     PASSKEY_NATIVE_HARMONY_ORIGIN: str = Field(
-        default='',
+        default='https://movie-pilot.org',
         description='原生 Passkey HarmonyOS 客户端允许的 WebAuthn Origin；逗号分隔用于签名身份轮换',
     )
     PASSKEY_NATIVE_INSTANCE_URLS: str = Field(
