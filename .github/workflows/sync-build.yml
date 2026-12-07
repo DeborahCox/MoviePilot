@@ -171,7 +171,10 @@ jobs:
             release_commit=$(git rev-parse "$release_commit^1")
           fi
           git merge-base --is-ancestor "$release_commit" HEAD || { echo 'Backend Fork does not contain the upstream release' >&2; exit 1; }
-          TAG="$TAG" python3 -c 'import os, version; assert version.APP_VERSION == version.FRONTEND_VERSION == os.environ["TAG"], "Fork v3 version does not match upstream release"'
+          # 上游允许前后端版本错位（如 v3.3.1 后端配套 v3.3.2 前端），
+          # 因此后端版本必须等于 release tag，前端版本以上游 version.py 声明为准。
+          git show "$release_commit:version.py" > "$RUNNER_TEMP/upstream-version.py"
+          TAG="$TAG" python3 -c 'import os, importlib.util, pathlib; import version as fork; spec = importlib.util.spec_from_file_location("upstream_version", pathlib.Path(os.environ["RUNNER_TEMP"]) / "upstream-version.py"); upstream = importlib.util.module_from_spec(spec); spec.loader.exec_module(upstream); assert fork.APP_VERSION == os.environ["TAG"], "Fork APP_VERSION does not match upstream release"; assert fork.FRONTEND_VERSION == upstream.FRONTEND_VERSION, "Fork FRONTEND_VERSION does not match upstream release declaration"'
 
       - name: Checkout frontend (fork v3)
         uses: actions/checkout@v4
