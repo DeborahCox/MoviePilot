@@ -541,6 +541,13 @@ moviepilot config set MUSIC_RELEASE_SCRIPT_PRIORITY Hans,Hant,Latn
 moviepilot config set MUSIC_TRACK_MATCH fallback_ignore_duration
 ```
 
+音乐总开关 `MUSIC_ENABLE` 默认开启，可在网页“设定 → 高级设置 → 媒体”维护，也可使用
+`moviepilot config set MUSIC_ENABLE false` 关闭。保存后立即停止接纳音乐搜索、订阅、推荐、整理及音乐库同步，
+网页和原生 App 隐藏音乐入口、来源及专属设置；已保存的订阅、历史和配置保留，重新开启后恢复使用。
+关闭时纯音乐 PT 站点的刷新、RSS、索引及宿主网络 SDK 访问被屏蔽，混合站点的影视功能保持可用。
+CookieCloud 不自动探测或添加纯音乐站点，也不会重新创建已停用站点；需要音乐站点时请手工添加。
+插件通过宿主模块及网络 SDK 调用时遵循相同约束；自行使用第三方网络库的插件需单独停用相关任务。
+
 `MUSIC_LOCAL_COVER_ENABLE` 开启时，下载器监控和文件系统监控的自动音乐整理会同步同目录中
 符合 `MUSIC_COVER_FILE_PATTERNS` 的封面，再由刮削按在线优先、本地回退的顺序写入音轨。
 封面须在该次规划时已存在，并能关联到唯一专辑；后来才落盘的封面需要重新提交专辑目录整理。
@@ -616,7 +623,8 @@ docker compose start <service>
 - SQLite 使用在线备份 API，PostgreSQL 使用镜像内置的 `pg_dump` custom format
 - SQLite 插件自有数据库会在创建宿主备份时同步备份到 `database_backup/plugins/<插件ID>/`，文件名格式为 `<插件ID>_<插件版本>_sqlite_<时间>.db`
 - PostgreSQL 插件自有数据库使用独立 schema；插件建库会校验当前账号的 schema 使用和建表权限，权限不足时插件不会进入运行态
-- 源码部署使用 PostgreSQL 时，宿主机需安装 `pg_dump` 和 `pg_restore` 并加入 `PATH`；Docker 镜像已内置
+- PostgreSQL 备份和还原优先使用同主版本客户端。镜像提供 PostgreSQL 16 和 18 客户端。当默认客户端为 17 或以上且找不到同主版本工具时，PostgreSQL 12 至 15 使用镜像内的 16 客户端。源码部署需安装相应的 `pg_dump` 和 `pg_restore`，并让 MoviePilot 能从 `PATH` 或系统安装目录找到工具。
+- PostgreSQL 归档校验只检查归档目录。切换前应在隔离空库实际还原一次。升级后的库可能包含旧归档未记录的表，回退到旧结构应恢复到空库。
 - 默认目录为配置目录下的 `database_backup/`，可通过 `DB_BACKUP_PATH` 调整
 - 备份、列举和校验可独立通过 CLI 执行
 - 还原会覆盖当前数据库，执行前必须停止 MoviePilot；运行中的 Web API 和插件 SDK 不提供还原入口

@@ -2,6 +2,15 @@
 
 本文面向通过 MCP 调用 MoviePilot 的外部 Agent 和工具开发者。接入后，客户端通过工具目录发现能力，按 JSON Schema 构造参数，并根据业务结果判断操作是否完成。
 
+### 浏览器通知登记与取消
+
+`POST /api/v1/message/webpush/subscribe` 和 `/unsubscribe` 使用当前启用本地账号，
+请求包含浏览器 `endpoint` 与 `keys.p256dh`、`keys.auth`，兼容可选 `expirationTime`。
+客户端指定 owner 返回 `422`；
+跨账号换绑须持有原订阅两个密钥，否则返回 `409`。取消须在退出登录前完成且仅影响本人设备。
+超级管理员的 `/message/webpush/send` 只发送给持久化且归属有效的设备；旧无归属登记不参与投递。
+这些是浏览器 REST 入口，不增加 MCP/Agent operation。完整合同见 [浏览器通知账号归属](webpush.md)。
+
 ### App 原生通行密钥（REST）
 
 新增 `/api/v1/mfa/passkey/native/status`、管理员确认当前入口的 `native/instance` 及 `register/start`、`register/finish`、
@@ -136,6 +145,14 @@ Server 使用独立 SQL 表长期保存关系，不属于识别缓存清理范�
 和 Authorization 区分缓存变体；切换身份后重新校验访问。其它业务 API
 继续按 `no-store` 读取。
 
+### 音乐功能开关
+
+`GET /api/v1/system/global/user` 为登录用户返回 `MUSIC_ENABLE`，缺省为 `true`。
+管理员通过现有设置或环境配置接口保存该布尔值，立即生效；关闭时 `/music/*`、音乐推荐及 Agent 音乐推荐返回 `403`，
+音乐来源不出现在 `media.source` 目录中，音乐业务及纯音乐站点请求被停止。
+沿用现有设置 operation，不新增 MCP 工具；开关不删除已有音乐订阅、历史和配置。
+关闭期间不读取原有音乐榜单缓存，重开后可继续使用缓存；推荐来源目录同时隐藏音乐来源。
+
 ### 音乐资源人工候选
 
 `GET /api/v1/search/media/{media_id}` 及对应 `/stream` 接口在显式设置
@@ -143,6 +160,9 @@ Server 使用独立 SQL 表长期保存关系，不属于识别缓存清理范�
 与目标不符的资源。它们以 `match_status=candidate` 返回，`match_reason` 保留匹配原因，
 `media_info` 为空，不会绑定搜索目标身份。前端在“待确认”中展示，下载前仍须人工核对确认。
 默认精确搜索和自动订阅继续只采用精确匹配结果。
+单曲搜索只命中所属专辑时，不能据此确认种子包含目标单曲，不会自动提交整张专辑。
+自动订阅搜索会在 INFO 日志及订阅活动中记录未通过音乐身份匹配的具体原因；
+RSS 检查也会在订阅资源日志和活动中说明关联专辑或待确认单曲未被采纳的原因。
 
 ### iOS 媒体流与电视剧选集
 
@@ -169,6 +189,17 @@ Emby 系使用实际查询用户在当前剧集或季上的 `UserData.UnplayedIt
 `FileItem` 和 `media_type=video|audio`。接口再次核验用户的存储目录范围，只接受本地支持的视频、音频或 `.strm` 文件，并返回绑定当前用户、
 六小时后失效且不包含明文路径的 `file.` 条目标识。文件被替换或当前登录用户不匹配时票据失效。
 整理历史播放成功记录时使用目标文件，失败记录使用源文件；不会把媒体库目录或剧集系列作为播放对象。
+
+`GET /api/v1/mediaserver/detail?server=...&itemid=...` 的 Emby/Jellyfin 详情返回
+`part_count`（包含首段的总段数，未知时为 `null`）与 `parts`（包含首段的完整分卷队列）。
+每段包含自身的 `item_id`、从 1 开始的 `index`、可选 `name`、`duration_ms`、`path` 和
+`media_source_id`；顺序沿用服务器 `AdditionalParts` 的返回顺序。单文件、不支持分卷接口、
+空结果或分卷查询失败时 `parts=[]`，其余详情和多版本 `media_sources` 保持正常。
+客户端可按顺序把 `parts` 展开进播放队列，每段用自己的 `item_id` 及可选 `media_source_id`
+调用现有 `stream-info`，轨道和播放进度也按各段条目独立处理。
+Emby/Jellyfin 选择另一版本时，应先用该版本的媒体源 ID（即它自身的条目 ID）重新查询
+`detail`，再取该版本的 `parts`，不要沿用默认版本的分卷。该接口提供发现能力；选段和自动连播
+需要客户端接入队列。`PartCount` 是条目属性，不应作为 Jellyfin 的 `Fields` 枚举值请求。
 
 `GET /api/v1/mediaserver/stream-info?itemid=...` 按已入库媒体服务器条目返回 `content_url`
 、可选 `strm_url`、媒体类型、所属媒体服务器 `server` 和同目录同基础文件名的外挂字幕清单；音频条目还会返回表演者、专辑和可选 LRC 歌词地址。
@@ -373,10 +404,17 @@ Web 影视精确与标题 SSE 的 `manual_paging=true` 模式在最终 `done` �
 
 ### 通知配置与交互身份
 
-渠道用户和管理员统一在用户管理右下角“渠道授权”弹窗管理。`GET /api/v1/authorization/`
+渠道用户和管理员统一在“消息 & 交互 → 消息渠道”右侧的“渠道授权”弹窗管理。`GET /api/v1/authorization/`
 返回成员和脱敏渠道目录；`POST /api/v1/authorization/` 直接添加授权，
 `PUT /api/v1/authorization/{member_id}` 批准、拒绝、调整或停用。仅网页登录系统管理员可管理。
 `POST /api/v1/authorization/binding` 为当前已登录账号生成五分钟一次性关联码，由本人在原渠道私聊提交。
+`DELETE /api/v1/authorization/{member_id}` 使用 JSON `{expected_updated_at, confirm_approved}` 删除当前授权记录；已授权记录须 `confirm_approved=true`。
+`POST /api/v1/authorization/batch` 接受 `action`（`approve/reject/disable/delete`）、
+`members: [{id, expected_updated_at}]`（1—100 个不同成员）、可选 `scopes` 和 `confirm_approved`。
+批量通过仅处理待审批并授予普通成员与明确能力；拒绝仅处理待审批，停用仅处理已授权，删除支持全部状态。
+整批任一版本或状态冲突返回 409 且全部回滚，未确认删除已授权记录返回 400；非法或重复请求返回 422。
+成功结果为 `{members, deleted_ids}`。批量管理与单条删除均仅允许网页登录系统管理员。
+删除只移除授权及派生权限，保留业务归属和历史，旧授权与旧任务不能被同一用户重新申请恢复。
 成员无需网页登录账号，普通成员 API 只开放明确的搜索、订阅、下载能力，定时任务另行授权。
 渠道内部令牌限定 operation、HTTP 方法与路径，并实时校验授权，不可用于其它路由或网页登录。
 旧白名单按通知实例迁移，投递接收人不再隐含授权。详见[通知渠道授权](channel-authorization.md)。
@@ -399,8 +437,46 @@ Web 会话沿用当前用户；无渠道调用不携带收件人，插件回执�
 宿主按渠道选择上传图片、发送文件或行内图片；不支持的本地附件会明确提示，不能伪装为发送成功或泄露本地路径。
 省略 `native_image` 时保留现有封面通知。详见[统一图片与附件协议](message-attachments.md)。
 
-`POST /api/v1/notification/config` 保存通知渠道时要求名称和稳定 `id` 各自唯一。
-改名应保留原 `id`；复制为新的渠道实例应使用新的 `id`，避免共享登录凭据。
+说明文字和媒体分别记录投递结果。已确认的说明保留回执，平台明确未接受附件时只重试未完成分段。
+
+管理员通过 `GET /api/v1/notification/channels` 读取通知投递、机器人交互和共享连接摘要。已删除连接不再保留名称。名称只与当前连接比较；同名重建获得新身份，历史连接、授权和在途投递仍绑定原稳定身份。
+`POST /api/v1/notification/channels/connections` 创建连接，两个功能均从关闭状态开始。
+`PUT /api/v1/notification/channels/{connection_id}/{resource}` 使用对应资源的
+`expected_revision` 保存 `connection`、`notification` 或 `interaction`。
+同一资源的过期写入返回 HTTP 409。连接响应只返回摘要，名称变更保留稳定 ID。
+创建或重命名时，若名称与另一个连接重复（忽略大小写），请求返回 HTTP 422。
+插件自定义通知类型可以创建连接和通知路由，交互入口由宿主支持的渠道决定。
+读取接口通过 `can_delete_connections` 声明是否支持移除。管理员用
+`GET /api/v1/notification/channels/{connection_id}/references` 读取确认时的成员及定时任务数量，再用
+`DELETE /api/v1/notification/channels/{connection_id}/connection` 提交 `expected_revision`、
+`notification_revision` 和 `interaction_revision`。没有对应功能配置时传 `null`。
+任一版本变化时返回 HTTP 409。删除后连接、通知、交互及排序配置完整移除，名称释放。
+历史成员、任务及在途消息保留原稳定 ID，后续写入或同名重建不能重新启用旧身份。
+微信 ClawBot 保存连接后从「连接设置」进入「登录状态」。
+`POST /api/v1/notification/manage` 中 ClawBot 的 `params.saved_connection=true` 要求 `params.source`
+使用已保存的连接 ID。二维码和登录状态绑定该连接，关闭连接时管理登录不会启动入站轮询。
+支持官方身份核验的连接在摘要中提供 `can_rotate_credential`。管理员通过
+`PUT /api/v1/notification/channels/{connection_id}/credential` 提交 `secret` 和 `expected_revision`。
+账号不一致时响应 HTTP 409。无法核验时，响应包含 `credential_status=verification_required`，
+连接已暂停实际收发。核验成功后使用原连接 ID 和身份空间。
+读取结果中的 `admission_modes` 和 `rule_kinds` 按连接 ID 列出可选首次使用模式与匹配条件。
+交互配置可更新 `admission`、`admission_rules`、`auto_download` 和 `auto_download_rules`。
+`admission` 可选 `manual`、`manual_rules`、`rules`、`open`。
+`auto_download` 可选 `off`、`specified`、`all`，只用于有下载权限用户的传统搜索。
+规则含 `kind`（`user`、`group` 或 `private`）和 `target`（私聊为空）。首次使用规则还含
+`scopes`（从 `search`、`subscribe`、`download`、`schedule` 选取）。两种规则支持布尔值 `enabled`。QQ 支持 `group` 和 `user`。
+对 VoceChat，可用连接编辑端点设置只写的 `inbound_token`，连接摘要仅公布是否已配置。
+
+`GET /api/v1/notification/channels/{connection_id}/connection` 可读取二次编辑的版本、非敏感值和可写字段名称。
+`PUT` 使用同一路径提交带 `expected_revision` 的 `provider_config` 局部更新。
+`PUT /api/v1/notification/channels/order/{feature}` 接收 `expected_order` 和 `order`，分别保存通知或交互的卡片顺序。
+
+旧客户端通过 `GET /api/v1/system/setting/Notifications` 读取兼容投影，
+`POST /api/v1/notification/config` 仅接收旧格式能安全表达的写入。无法表达的变更返回 HTTP 409。
+用新版修改过的连接名称或总开关需要通过带版本号的连接接口继续编辑。
+关闭机器人交互后，授权列表将对应渠道标为停用，直接授权接口拒绝对该渠道创建成员。
+渠道审批回执与审批结果在同一事务中保存，由后台向原连接私聊投递。
+审批接口成功表示授权结果已提交。后台会核对成员的审批版本和连接身份，失效的回执直接结算。
 通过消息渠道发起普通重启时，完成回执保留发起时的 `source` 配置。
 
 `POST /api/v1/notification/app` 使用当前激活用户的既有 Bearer 登录态管理 AppPush，
@@ -441,6 +517,10 @@ Discord 仅指定 `userid` 的定向通知使用私聊；无法私聊时返回�
 
 显式传入 `target_path` 时，若未匹配目录配置，则保留自定义目标路径，并按请求的类型、分类
 子目录开关拼接路径；例如 `/media` 可得到 `/media/电影/华语电影`，不会自动补入 `links`。
+影视整理的 `target_path` 应为重命名模板目录之上的媒体库根目录。若路径末段已包含模板生成的
+剧名、电影名或剧名与季目录，预览和实际规划均会拒绝，并提示改用媒体库根目录或自动匹配；
+例如模板为 `{{title}} ({{year}})/Season {{season}}/...` 时，不应传入
+`/media/国漫/吞噬星空 (2020)/Season 1`，应传入 `/media/国漫`。只生成文件名的模板不受此限制。
 该分支在预览和实际规划时均输出 WARNING，包含源存储与路径、传入的目标根路径及计算后的目标路径。
 需要使用已配置的库路径时，请选择自动匹配，并在执行前通过整理预览核对目标位置。
 
@@ -820,7 +900,7 @@ Agent 仅在回答 MoviePilot 使用、配置、开发、故障或 PT 站点规�
 - 参数省略、空字符串与 `null` 的含义由具体操作决定。例如更新订阅时，省略字段通常保留原值，允许清空的字段可使用空值；不要把整份读取结果不加筛选地回写。
 - `agent_task` 更新的 `enabled:null` 保留原启用状态，仅重命名暂停任务不会恢复调度。MCP 工具发现和 Google 模型发现会读取全部分页；重复游标或超过分页上限时报告失败。
 - `agent_task` 创建时固定真实执行账号；渠道入口须唯一绑定启用账号。后台查询与管理员操作沿用同一账号权限，身份失效记录为失败。升级前的任务须从原会话 `update` 确认绑定或重新创建，详见[自主任务执行账号](agent-execution.md#自主任务执行账号)。
-- 传统消息会话按渠道、配置接入源与原始用户 ID 隔离，停止、清除、状态和确认操作使用同一范围。WebAgent 后台完成追加本轮展示历史，前端完整快照仍按原合同替换。
+- 传统消息会话按渠道、稳定连接、真实发言人、群组和线程隔离，停止、清除、状态和确认操作使用同一范围。WebAgent 后台完成追加本轮展示历史，前端完整快照仍按原合同替换。
 - Web 智能助手的临时附件按创建者账号隔离；下载、语音转写和附件事件只接受同一账号登记的引用，跨账号访问按不存在处理。
 - Agent 文件工具的禁止覆盖创建使用排他提交；同目标并发版本修改只允许仍匹配原 SHA 的请求提交。冲突后重新读取当前文件再编辑。`view_image` 使用只读权限，普通用户可读取允许范围内的公共技能图片。
 - 安装市场技能保留用户明确选择的 GitHub 分支，该分支不可用时不改装默认分支。Agent 运行时人格文件变化使缓存失效；关闭 Agent 配置会通过能力 owner 停止服务。
@@ -915,3 +995,21 @@ REST 调用示例：
 - [下载器操作参考](../skills/downloader-operation/SKILL.md)、[媒体服务器操作参考](../skills/mediaserver-operation/SKILL.md)、[数据库操作参考](../skills/database-operation/SKILL.md)：原生服务与 SQL 操作合同。
 
 本文维护连接方式、发现流程、调用结构和结果处理。字段清单、操作全集、提供方差异由运行时 Schema 及对应参考维护；新增业务能力时不应继续向本文追加 REST 路由表、前端展示契约或版本变更记录。
+
+
+### 通知范围多选与个人通知回退
+
+`PUT /api/v1/notification/channels/{id}/notification` 的每条规则支持 `audiences` 数组，成员仅为 `admin/user/all`，空数组沿用全局，旧 `audience` 单选可继续读取。多选仅筛选宿主通知类别；个人类别仍只能发绑定地址/允许账号，平台全体目标必须限定 `audiences=["all"]`。规则分享使用第二版，并兼容第一版导入。
+
+`POST /api/v1/system/setting/NotificationSwitchs` 的每个场景对象支持 `missing_user`：`admin`（默认）或 `skip`。只影响无法确定操作用户的个人分支，不取消明确选中的管理员分支。系统设置合同拒绝其他值，旧场景缺省该字段时保留原管理员回退行为。
+
+## 渠道平台扩展边界
+
+公共用例、授权、受众、发送时间与 Outbox 保持由宿主执行；平台身份、地址协议、凭据、诊断与特殊分段由所属模块实现。注册方式、兼容和完整调用链见[平台边界](channel-refactor/platform-boundaries.md)。
+
+`GET /api/v1/notification/channels` 增加 `providers`（类型到显示名称）和按连接 ID 的 `capabilities`，包含规则/目标类型、标签键、线程/账号筛选、回调令牌/登录管理能力及交互表单扩展键。能力不携带凭据，也不授予业务权限。`PUT .../{connection_id}/interaction` 的规范扩展输入为 `platform_options`；后端模块负责校验。Discord 的旧 `command_guild_id` 输入/输出保留兼容；canonical 持久化不再保存该 flat 字段。通知规则后端验证始终执行，前端不根据平台名自行解释地址。公开 MCP 工具和插件调用方式不变。
+
+`NotificationChannel` 的内置编码保持兼容，扩展传输为 `platform:<小写标识>`（本体 1–55 字符）；可解析的标识不授予信任或权限。管理员直接录入成员绑定请求中的稳定连接 ID，provider 和传输类型由服务端连接配置确定。`AdmissionProof` 的 provider/namespace/来源只在宿主私有入口生成，公开消息 JSON 不接受这些信任事实。
+
+
+渠道 SDK v1 及公开兼容接口的边界见[接入与兼容台账](channel-refactor/sdk-boundaries.md)。现有消息 HTTP 路径、API_TOKEN/登录认证及返回结构保留；来源明确时固定宿主 parser，省略来源只接受唯一规范结果，公开参数不能设置 SDK 信任标记或私有证明。成功响应代表任务提交，不代表成员已批准或业务操作已获授权。旧通知配置写入仍通过当前资源服务执行身份、revision 与权限保护。
