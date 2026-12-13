@@ -68,6 +68,11 @@ jobs:
 
       - name: Merge upstream release commit
         id: sync
+        env:
+          # PAT（需 workflow scope）：merge 上游可能触及 .github/workflows/*，
+          # GITHUB_TOKEN 无 workflow scope，push 会被 GitHub 拒绝
+          # （refusing to allow a GitHub App to create or update workflow without workflow scope）。
+          CI_PUSH_PAT: ${{ secrets.CI_PUSH_PAT }}
         run: |
           set -euo pipefail
           RELEASE_SHA="${{ steps.release.outputs.sha }}"
@@ -76,7 +81,18 @@ jobs:
             echo "updated=false" >> "$GITHUB_OUTPUT"
           else
             git merge --no-edit "$RELEASE_SHA"
-            git push origin HEAD:v3
+            if [[ -n "${CI_PUSH_PAT:-}" ]]; then
+              # 与 actions/checkout 同款 extraheader 方式注入凭据，token 不进命令行参数与日志。
+              auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${CI_PUSH_PAT}" | base64 -w0)"
+              git config --local http.https://github.com/.extraheader "${auth_header}"
+              trap 'git config --unset --local http.https://github.com/.extraheader || true' EXIT
+              git push origin HEAD:v3
+              git config --unset --local http.https://github.com/.extraheader || true
+              trap - EXIT
+            else
+              echo 'CI_PUSH_PAT is not set; GITHUB_TOKEN push may fail if the merge touches .github/workflows/*' >&2
+              git push origin HEAD:v3
+            fi
             echo "updated=true" >> "$GITHUB_OUTPUT"
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
