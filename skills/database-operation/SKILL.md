@@ -1,6 +1,6 @@
 ---
 name: database-operation
-version: 23
+version: 24
 description: >-
   Use this skill when you need to inspect, query, maintain, or carefully modify
   the MoviePilot database. This skill uses the bundled scripts/mp-db.py helper,
@@ -166,7 +166,7 @@ and pass the flag only for an explicitly authorized repair.
 - Purpose: Stores Web Agent and messaging-channel session indexes, titles, previews, and message snapshots.
 - Useful queries: Tracing Agent history or context restoration by user, session, or update time.
 - Write boundary: Owned by the Agent conversation service; do not rewrite message JSON, counters, or ownership.
-- Columns: `id`, `session_id`, `client_session_id`, `user_id`, `username`, `channel`, `source`, `original_chat_id`, `title`, `preview`, `agent_messages`, `display_messages`, `message_count`, `created_at`, `updated_at`
+- Columns: `id`, `session_id`, `client_session_id`, `user_id`, `username`, `channel`, `source`, `original_chat_id`, `title`, `preview`, `agent_messages`, `display_messages`, `display_epoch`, `display_revision`, `history_key`, `history_protected`, `history_turns`, `history_pending_count`, `message_count`, `created_at`, `updated_at`
 
 ### `agentinvocation`
 - Purpose: Durable Agent write invocation identity and last observed outcome, including confirmed asynchronous submission.
@@ -431,7 +431,7 @@ and pass the flag only for an explicitly authorized repair.
 - Purpose: Stores workflow definitions, triggers, action graphs, execution context, and runtime state.
 - Useful queries: Inspecting scheduled/event workflows, pause state, current action, run count, and failures.
 - Write boundary: Create, modify, run, pause, or reset through the workflow API.
-- Columns: `id`, `name`, `description`, `timer`, `trigger_type`, `event_type`, `event_conditions`, `state`, `current_action`, `result`, `run_count`, `actions`, `flows`, `context`, `execution_config`, `execution_state`, `add_time`, `last_time`
+- Columns: `id`, `name`, `description`, `timer`, `trigger_type`, `event_type`, `event_conditions`, `state`, `definition_revision`, `current_action`, `result`, `run_count`, `actions`, `flows`, `context`, `execution_config`, `execution_state`, `add_time`, `last_time`
 
 ## Database Action Contract
 

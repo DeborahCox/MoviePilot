@@ -1573,6 +1573,16 @@
       "enum_name": "MountedLocalDiskDeleteEmptyDirs",
       "source_file": "app/schemas/types.py"
     },
+    "MusicIndexerSites": {
+      "description": "音乐资源搜索站点范围，留空时使用全部支持音乐的启用站点",
+      "enum_name": "MusicIndexerSites",
+      "source_file": "app/schemas/types.py"
+    },
+    "MusicRssSites": {
+      "description": "音乐订阅站点范围，留空时使用全部支持音乐的启用站点",
+      "enum_name": "MusicRssSites",
+      "source_file": "app/schemas/types.py"
+    },
     "NativePasskeyInstanceUrls": {
       "description": "管理员在官方 App 中明确确认的原生通行密钥实例入口",
       "enum_name": "NativePasskeyInstanceUrls",
@@ -1594,7 +1604,7 @@
       "source_file": "app/schemas/types.py"
     },
     "NotificationTemplates": {
-      "description": "通知消息格式模板",
+      "description": "四场景通知文字模板对象；仅 title/text/rich_message，省略继承默认，空字符串清空；保存必须携带 expected_revision",
       "enum_name": "NotificationTemplates",
       "source_file": "app/schemas/types.py"
     },

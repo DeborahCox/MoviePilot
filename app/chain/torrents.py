@@ -12,7 +12,12 @@ from app.application.configuration import (
     get_chain_runtime_config_snapshot,
     get_configured_system_config,
 )
-from app.application.rss import RssHelper, RssLinkResult, ensure_site_rss
+from app.application.rss import (
+    RssHelper,
+    RssLinkResult,
+    ensure_site_rss,
+    extract_rss_torrent_metadata,
+)
 from app.application.site.access import site_resource_access_allowed
 from app.application.site.observation import SiteSearchObservation, capture_site_search_observation
 from app.application.site.protocol import site_domain, torrent_resource_identity
@@ -439,6 +444,7 @@ class TorrentsChain(ChainBase):
             for item in rss_items:
                 if not item.get("title"):
                     continue
+                description, labels = extract_rss_torrent_metadata(item)
                 torrentinfo = TorrentInfo(
                     site=site.get("id"),
                     site_name=site.get("name"),
@@ -452,12 +458,14 @@ class TorrentsChain(ChainBase):
                     site_order=int(site.get("pri") or 0),
                     site_downloader=site.get("downloader"),
                     title=item.get("title"),
+                    description=description,
                     enclosure=item.get("enclosure"),
                     page_url=item.get("link"),
                     size=float(item.get("size") or 0),
                     pubdate=item["pubdate"].strftime("%Y-%m-%d %H:%M:%S") if item.get("pubdate") else None,
                     # RSS 报文不带站点分类，按站点媒体类型补充，否则音乐资源无法进入音乐订阅匹配
                     category=site_media_type.value if site_media_type else None,
+                    labels=labels,
                 )
                 ret_torrents.append(torrentinfo)
         finally:
@@ -906,6 +914,7 @@ class TorrentsChain(ChainBase):
             progress_callback: Optional[Callable[..., None]] = None,
             include_music: bool = False,
             site_observer: Optional[Callable[[dict[str, object]], None]] = None,
+            music_sites: Optional[set[int]] = None,
     ) -> Dict[str, List[Context]]:
         """
         刷新所选站点并合并共享候选，保留手工及插件入口的同步调用合同。
@@ -915,6 +924,7 @@ class TorrentsChain(ChainBase):
         :param progress_callback: 每个站点完成后更新进度
         :param include_music: 是否追加音乐专用入口
         :param site_observer: 接收各站点的请求、结果和候选事实
+        :param music_sites: 只在指定站点追加音乐入口，旧调用未指定时沿用 include_music
         :return: 本次所选站点的最新共享候选
         """
         stype = self._cache_type(stype)
@@ -947,7 +957,8 @@ class TorrentsChain(ChainBase):
             """
             while (claimed := _next_indexer()) is not None:
                 position, indexer = claimed
-                domain, contexts, fact = self.refresh_site(indexer, stype, include_music)
+                fetch_music = include_music and (music_sites is None or indexer.get("id") in music_sites)
+                domain, contexts, fact = self.refresh_site(indexer, stype, fetch_music)
                 with state_lock:
                     results[position] = (domain, contexts)
                     state["finished"] += 1
