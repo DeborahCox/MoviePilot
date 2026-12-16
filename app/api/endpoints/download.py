@@ -9,12 +9,10 @@ from typing import Annotated, Any, List, Optional, Union
 import anyio
 from fastapi import Body, Depends, HTTPException, status
 
-from app.adapters.web.security.access import verify_token
 from app.api.dependencies.auth import (
-    get_current_active_manage_user,
-    get_current_active_user,
-    get_current_active_user_async,
     get_current_download_viewer,
+    require_web_operation,
+    require_web_operation_async,
 )
 from app.api.dependencies.site import get_site_sync_query_service
 from app.api.principal import ApiPrincipal
@@ -64,7 +62,6 @@ from app.schemas.file import FileURI as _SchemaFileURI
 from app.schemas.media import normalize_media_source, resolve_media_identity
 from app.schemas.music import MusicInfo as _SchemaMusicInfo
 from app.schemas.response import Response as _SchemaResponse
-from app.schemas.token import TokenPayload as _SchemaTokenPayload
 from app.schemas.transfer import DownloaderTorrent as _SchemaDownloaderTorrent
 from app.schemas.types import (
     MUSIC_ARTIST_COLLECTION_CATEGORY,
@@ -479,7 +476,7 @@ def download(
     downloader: Annotated[str | None, Body()] = None,
     save_path: Annotated[str | None, Body()] = None,
     download_category: Annotated[str | None, Body()] = None,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_web_operation("download.add")),
 ) -> Any:
     """
     添加下载任务（含媒体信息）
@@ -531,7 +528,7 @@ def download_artist_collection(
     torrent_in: _SchemaTorrentInfo,
     downloader: Annotated[str | None, Body()] = None,
     save_path: Annotated[str | None, Body()] = None,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_web_operation("download.artist_collection")),
 ) -> Any:
     """
     按艺术家身份添加一个合集种子，不将其伪装为单张专辑。
@@ -603,7 +600,7 @@ def add(
     # 保存路径, 支持<storage>:<path>（如rclone:/MP, smb:/server/share/Movies）或已配置下载目录的名称（别名）
     save_path: Annotated[str | None, Body()] = None,
     download_category: Annotated[str | None, Body()] = None,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_web_operation("download.add")),
 ) -> Any:
     """
     添加下载任务（不含媒体信息）
@@ -686,7 +683,7 @@ def download_subtitle(
     media_source: Annotated[MediaSource, Body()],
     media_id: Annotated[str, Body()],
     save_path: Annotated[str | None, Body()] = None,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_web_operation("download.add")),
     query: SiteQueryService = Depends(get_site_sync_query_service),
 ) -> Any:
     """
@@ -721,7 +718,7 @@ def download_subtitle(
 def start(
     hashString: str,
     name: Optional[str] = None,
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation("download.manage")),
 ) -> Any:
     """
     由管理用户启动指定下载任务。
@@ -735,7 +732,7 @@ def start(
 def stop(
     hashString: str,
     name: Optional[str] = None,
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation("download.manage")),
 ) -> Any:
     """
     由管理用户暂停指定下载任务。
@@ -753,7 +750,7 @@ def stop(
 async def update_task(
     hashString: str,
     payload: _SchemaDownloadTaskUpdateRequest,
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation_async("download.manage")),
 ) -> _SchemaResponse[Any]:
     """
     由管理用户执行下载任务启停、标签、限速、Tracker 和保存位置修改。
@@ -789,7 +786,7 @@ async def update_task(
 async def classify_source(
     hashString: str,
     payload: _SchemaDownloadSourceClassificationRequest,
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation_async("download.manage")),
 ) -> _SchemaResponse[Any]:
     """
     复用媒体识别链生成资源目录和根目录名，确认后仅通过下载器执行。
@@ -811,14 +808,14 @@ async def classify_source(
     response_model=List[_SchemaServiceClientInfo],
 )
 async def clients(
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("download.clients")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
     """
     查询当前用户可见的已启用下载器名称与类型。
 
-    :param current_user: 当前已激活用户，用于按允许访问用户名过滤
+    :param current_user: 具备下载器查询权限的当前用户，用于按允许访问用户名过滤
     :param page: 兼容客户端的分页参数，此接口不据此分页
     :param count: 兼容客户端的数量参数，此接口不据此截断
     :return: 当前用户可见的已启用下载器的名称和类型列表
@@ -840,7 +837,11 @@ async def clients(
 
 
 @router.get("/paths", summary="查询可用下载路径", response_model=List[_SchemaDownloadDirectory])
-def paths(_: _SchemaTokenPayload = Depends(verify_token), page: CompatiblePageParam = None, count: CompatibleCountParam = None) -> Any:
+def paths(
+    _: ApiPrincipal = Depends(require_web_operation("download.paths")),
+    page: CompatiblePageParam = None,
+    count: CompatibleCountParam = None,
+) -> Any:
     """
     查询可直接用于下载接口 save_path 参数的下载路径；返回项的非空 name 也可直接作为 save_path 提交
     """
@@ -867,7 +868,7 @@ def paths(_: _SchemaTokenPayload = Depends(verify_token), page: CompatiblePagePa
 def delete(
     hashString: str,
     name: Optional[str] = None,
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation("download.manage")),
 ) -> Any:
     """
     由管理用户删除下载任务及其源文件。
