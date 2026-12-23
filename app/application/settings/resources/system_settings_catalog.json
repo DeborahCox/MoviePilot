@@ -136,6 +136,11 @@
       "group": "database",
       "source_file": "app/runtime/config.py"
     },
+    "APP_AGENT_ENABLE": {
+      "description": "APP 是否开启智能助手入口及相关设置；关闭后三端客户端隐藏智能助手入口与设置项",
+      "group": "ai_agent",
+      "source_file": "app/runtime/config.py"
+    },
     "APP_DOMAIN": {
       "description": "域名 格式；https://movie-pilot.org",
       "group": "application",
@@ -247,7 +252,7 @@
       "source_file": "app/runtime/log.py"
     },
     "BIG_MEMORY_MODE": {
-      "description": "大内存模式",
+      "description": "大内存模式（受限容器内自动使用标准内存配置）",
       "group": "performance",
       "source_file": "app/runtime/config.py"
     },
@@ -638,6 +643,11 @@
     },
     "FANART_ENABLE": {
       "description": "Fanart开关",
+      "group": "fanart",
+      "source_file": "app/runtime/config.py"
+    },
+    "FANART_IMAGE_DOMAIN": {
+      "description": "Fanart图片代理地址，非空时替换响应中 assets.fanart.tv 图片地址的域名，留空使用官方地址",
       "group": "fanart",
       "source_file": "app/runtime/config.py"
     },

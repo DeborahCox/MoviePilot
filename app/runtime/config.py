@@ -3,6 +3,7 @@
 """
 
 import copy
+import functools
 import json
 import os
 import platform
@@ -64,6 +65,68 @@ SettingConverter = Callable[[Any, Any], Tuple[Any, bool]]
 SettingMigration = Callable[[Dict[str, Any]], Dict[str, Tuple[Any, Any]]]
 SettingValidator = Callable[[Any], Optional[str]]
 SettingSerializer = Callable[[Any], str]
+
+_BIG_MEMORY_MODE_MIN_BYTES = 4 * 1024**3
+_CGROUP_MEMORY_LIMIT_PATHS = (
+    Path("/sys/fs/cgroup/memory.max"),
+    Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+)
+
+
+@functools.cache
+def _cgroup_memory_limit_bytes() -> Optional[int]:
+    """
+    读取当前进程可用的 cgroup 或虚拟机物理内存上限。
+
+    Docker Desktop、Colima 等运行时可能只限制虚拟机内存，不为容器写入
+    ``memory.max``。此时回退到当前环境可见的物理内存，避免大内存配置在小型
+    虚拟机中失去保护。
+
+    :return: 内存上限，无法读取时返回 None
+    """
+    for path in _CGROUP_MEMORY_LIMIT_PATHS:
+        try:
+            raw_value = path.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            continue
+        if not raw_value or raw_value == "max":
+            continue
+        try:
+            limit = int(raw_value)
+        except ValueError:
+            continue
+        if 0 < limit < 1 << 60:
+            return limit
+    try:
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        page_count = int(os.sysconf("SC_PHYS_PAGES"))
+    except (OSError, ValueError, TypeError):
+        return None
+    physical_memory = page_size * page_count
+    return physical_memory if 0 < physical_memory < 1 << 60 else None
+
+
+@functools.cache
+def _allow_big_memory_mode(configured: bool) -> bool:
+    """
+    判断大内存模式是否适合当前进程的资源上限。
+
+    受限容器仍保留大内存模式配置项和业务开关，但使用标准缓存与线程池额度，
+    避免显式配置沿用到小于 4 GiB 的容器后把内存预算耗尽。
+
+    :param configured: 部署是否显式开启大内存模式
+    :return: 是否采用大内存资源配置
+    """
+    if not configured:
+        return False
+    limit = _cgroup_memory_limit_bytes()
+    if limit is not None and limit < _BIG_MEMORY_MODE_MIN_BYTES:
+        logger.warning(
+            "检测到 cgroup 内存上限为 %.2f GiB，自动使用标准内存配置以避免大内存模式耗尽容器预算",
+            limit / 1024**3,
+        )
+        return False
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -495,6 +558,7 @@ class ConfigModel(BaseModel):
     # Fanart配置
     FANART_ENABLE: bool = Field(default=True, description='Fanart开关')
     FANART_LANG: str = Field(default="zh,en", description='Fanart语言')
+    FANART_IMAGE_DOMAIN: str = Field(default="", description='Fanart图片代理地址，非空时替换响应中 assets.fanart.tv 图片地址的域名，留空使用官方地址')
     FANART_API_KEY: str = Field(default="d2d31f9ecabea050fc7d68aa3146015f", description='Fanart 接口访问密钥')
 
     # 云盘配置
@@ -907,7 +971,7 @@ class ConfigModel(BaseModel):
     FEISHU_ENCRYPT_KEY: Optional[str] = Field(default=None, description='飞书事件加密 Key')
 
     # 性能配置
-    BIG_MEMORY_MODE: bool = Field(default=False, description='大内存模式')
+    BIG_MEMORY_MODE: bool = Field(default=False, description='大内存模式（受限容器内自动使用标准内存配置）')
     RUST_ACCEL: Annotated[bool, SettingPolicy(validate=_validate_rust_accel)] = Field(
         default=True,
         description='Rust 加速总开关，free-threaded 运行时固定启用',
@@ -1010,6 +1074,10 @@ class ConfigModel(BaseModel):
     SCHEDULER_JOB_TIMEOUT: int = Field(default=3600, ge=0, description='协程调度任务默认执行超时秒数，0为不限制；不强行终止同步线程')
     AI_AGENT_GLOBAL: bool = Field(default=False, description='合局AI智能体')
     AI_AGENT_HIDE_ENTRY: bool = Field(default=False, description='是否隐藏前端全局智能体入口')
+    APP_AGENT_ENABLE: bool = Field(
+        default=True,
+        description='APP 是否开启智能助手入口及相关设置；关闭后三端客户端隐藏智能助手入口与设置项',
+    )
     AI_AGENT_PET: str = Field(default="", description='默认助手形象，格式为 插件ID:形象key，留空使用内置机器人；用户个人选择优先')
     AI_AGENT_OUTPUT_LANGUAGE: str = Field(default="zh-CN", description='内置智能助手输出语言，默认使用简体中文')
     LLM_PROVIDER: str = Field(default="deepseek", description='LLM提供商（支持内置主流厂商及通用 OpenAI / Anthropic 兼容入口）')
@@ -1583,7 +1651,7 @@ class Settings(BaseSettings, ConfigModel, LogConfigModel):
         """
         根据内存模式返回系统配置。
         """
-        if self.BIG_MEMORY_MODE:
+        if _allow_big_memory_mode(self.BIG_MEMORY_MODE):
             return SystemConfModel(
                 torrents=200,
                 refresh=100,
