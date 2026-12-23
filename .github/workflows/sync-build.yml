@@ -2,7 +2,7 @@ name: Sync upstream and build image
 
 on:
   schedule:
-    - cron: '23 */6 * * *'
+    - cron: '29 */6 * * *'
   workflow_dispatch:
     inputs:
       force_build:
