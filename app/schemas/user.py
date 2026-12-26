@@ -21,6 +21,7 @@ class UserPermissions(TypedDict, total=False):
     :ivar subscribe: 是否允许管理订阅
     :ivar manage: 是否允许系统管理
     :ivar dashboard: 是否允许访问仪表盘
+    :ivar agent: 是否允许使用智能助手
     :ivar admin: 管理员入口标识，实际授权仍取决于超级用户身份
     :ivar features: 功能键到启用状态的映射
     """
@@ -30,6 +31,7 @@ class UserPermissions(TypedDict, total=False):
     subscribe: bool
     manage: bool
     dashboard: bool
+    agent: bool
     admin: bool
     features: dict[str, bool]
 

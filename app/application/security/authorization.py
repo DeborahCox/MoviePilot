@@ -27,6 +27,8 @@ from app.domain.authorization import (
     AUTHORIZATION_SCOPES,
     CHANNEL_OPERATION_SCOPES,
     CHANNEL_PUBLIC_OPERATIONS,
+    linked_account_allows_scope,
+    normalize_authorization_scopes,
 )
 from app.schemas.channel import InteractionPolicy
 from app.schemas.message import Message
@@ -522,7 +524,7 @@ class ChannelAuthorizationService:
                 unique = transaction.find(current.notification_id, self._member_actor_ids(current, sender_id))
                 if unique is None or unique.id != member_id:
                     raise ValueError("同一发送者存在冲突授权，请联系管理员核对")
-            normalized = tuple(sorted(set(scopes)))
+            normalized = normalize_authorization_scopes(scopes)
             if queue_receipt and (current.status, current.role, current.scopes) == (status, role, normalized):
                 return current
             member = transaction.update(
@@ -555,6 +557,7 @@ class ChannelAuthorizationService:
             raise ValueError("请选择一至一百个不重复成员")
         if not set(scopes).issubset(AUTHORIZATION_SCOPES):
             raise ValueError("包含未知的授权能力")
+        normalized_scopes = normalize_authorization_scopes(scopes) if action == "approve" else ()
         with self._scope() as transaction:
             selected = []
             for member_id, version in sorted(targets):
@@ -581,7 +584,7 @@ class ChannelAuthorizationService:
                 updated = transaction.update(
                     member.id, status={"approve": "approved", "reject": "rejected", "disable": "disabled"}[action],
                     role="member" if action == "approve" else member.role,
-                    scopes=tuple(sorted(set(scopes))) if action == "approve" else member.scopes,
+                    scopes=normalized_scopes if action == "approve" else member.scopes,
                     reviewer_id=reviewer_id, expected_updated_at=member.updated_at,
                 )
                 self._stage_review_receipt(transaction, updated)
@@ -657,7 +660,8 @@ class ChannelAuthorizationService:
         if (
             member.status != "pending" or member.updated_at != grant.member_version
             or policy is None or not policy.enabled or policy.admission not in {"manual_rules", "rules"}
-            or policy.revision != grant.policy_revision or "schedule" not in grant.scopes
+            or policy.revision != grant.policy_revision
+            or "schedule" not in grant.scopes
         ):
             raise PermissionError("渠道规则或成员授权已变更，请从符合规则的会话重新创建定时任务")
 
@@ -670,7 +674,8 @@ class ChannelAuthorizationService:
             return None
         config = self.notification(channel, source)
         policy = config.interaction_policy
-        scopes = self.context_scopes(config, sender_id)
+        # 对话准入独立于定时任务身份，保持升级前任务授权标识可复用。
+        scopes = self.context_scopes(config, sender_id) - {"agent_chat"}
         if policy is None or "schedule" not in scopes:
             return None
         sender_id = channel_platform.resolve_actor_ids(channel, sender_id, provider=config.type)[0]
@@ -730,14 +735,7 @@ class ChannelAuthorizationService:
             admin = grant is None and member.role == "admin" and (linked is None or linked.is_superuser)
             scopes = set(grant.scopes if grant else AUTHORIZATION_SCOPES if admin else member.scopes)
             if linked is not None and not linked.is_superuser:
-                scopes = {
-                    scope
-                    for scope in scopes
-                    if linked.permissions.get(
-                        "subscribe" if scope == "schedule" else "manage" if scope == "download" else scope
-                    )
-                    is True
-                }
+                scopes = {scope for scope in scopes if linked_account_allows_scope(linked.permissions, scope)}
             if grant is not None and "schedule" not in scopes:
                 raise PermissionError("关联账号没有定时任务权限")
             if capability and not admin and capability not in scopes:
@@ -825,6 +823,8 @@ class ChannelAuthorizationService:
     ) -> UserSnapshot:
         """
         为已准入的本次操作取得独立业务归属，保留成员原审批状态。
+
+        关联网页账号时与审批成员共用相同的能力约束，事件授权不能扩大账号权限。
         """
         sender_id = channel_platform.resolve_actor_ids(channel, sender_id, provider=config.type)[0]
         with self._scope() as transaction:
@@ -835,9 +835,10 @@ class ChannelAuthorizationService:
             if not user or not user.is_active or user.notification_identity != member.user_identity:
                 raise PermissionError("渠道成员关联的账号不存在或已停用")
             if member.linked_user_id is not None:
-                permission = {"search": "search", "subscribe": "subscribe", "download": "manage"}[capability]
                 linked = transaction.user(member.linked_user_id)
-                if not linked or not linked.is_active or not (linked.is_superuser or linked.permissions.get(permission) is True):
+                if not linked or not linked.is_active or not (
+                    linked.is_superuser or linked_account_allows_scope(linked.permissions, capability)
+                ):
                     raise PermissionError("关联账号没有此操作的授权")
             transaction.commit()
             return replace(
