@@ -16,8 +16,6 @@ ROOT = Path(__file__).resolve().parents[3]
 DOCKERFILE = ROOT / "docker" / "Dockerfile"
 RELEASE_WORKFLOW = ROOT / ".github" / "workflows" / "build-v3.yml"
 BETA_WORKFLOW = ROOT / ".github" / "workflows" / "beta.yml"
-PR_AGENT_WORKFLOW = ROOT / ".github" / "workflows" / "pr-agent.yml"
-CODEX_EVENT_WORKFLOW = ROOT / ".github" / "workflows" / "moviepilot-codex-events.yml"
 WORKFLOW_ROOT = ROOT / ".github" / "workflows"
 
 ALLOWED_ACTION_REFS = {
@@ -33,7 +31,6 @@ ALLOWED_ACTION_REFS = {
     "docker/login-action@v4",
     "actions/upload-artifact@v7",
     "actions/download-artifact@v8",
-    "docker://ghcr.io/infinitypacer/pr-review-runner:latest",
 }
 
 
@@ -231,9 +228,9 @@ def test_direct_url_audit_requirement_rejects_unlocked_source(tmp_path: Path) ->
 
 
 @pytest.mark.parametrize("path", (RELEASE_WORKFLOW, BETA_WORKFLOW))
-def test_release_builds_publish_both_architectures_directly(path: Path) -> None:
+def test_release_builds_publish_gzip_images_directly(path: Path) -> None:
     """
-    正式版和 Beta 对各自的双架构产物同时发布原 gzip 标签和独立的 zstd 标签。
+    正式版和 Beta 直接发布双架构 gzip 镜像，并沿用标准标签。
 
     :param path: 正式或 Beta 发布流程文件
     """
@@ -246,14 +243,16 @@ def test_release_builds_publish_both_architectures_directly(path: Path) -> None:
         assert config["push"] is True
         assert config["pull"] is True
         assert set(config["platforms"].split()) == {"linux/amd64", "linux/arm64/v8"}
-        # 全局 tags 会重写两个导出器的 name，导致两种格式推到同一标签。
+        # 镜像名称由当前运行时的元数据生成，避免全局 tags 覆盖导出器中的名称。
         assert "tags" not in config
         source = "meta_ft" if "MOVIEPILOT_PYTHON_VARIANT=free-threaded" in config["build-args"] else "meta"
         tags = f"fromJSON(steps.{source}.outputs.json).tags"
-        gzip, zstd = config["outputs"].strip().splitlines()
-        assert 'type=image,"name=${{ join(' + tags + ", ',') }}\",compression=gzip," in gzip
-        assert 'type=image,"name=${{ join(' + tags + ", '-zstd,') }}-zstd\",compression=zstd," in zstd
-        assert "compression-level=15,force-compression=true,oci-mediatypes=true" in zstd
+        outputs = config["outputs"].strip().splitlines()
+        assert len(outputs) == 1
+        assert f"join({tags}, ',')" in outputs[0]
+        assert "compression=gzip," in outputs[0]
+        assert "compression-level=9,force-compression=true" in outputs[0]
+        assert "zstd" not in outputs[0]
         assert "cache-to" in config
     assert all("trivy" not in step.get("uses", "") for step in steps)
 
@@ -283,25 +282,6 @@ def test_all_workflows_are_valid_yaml() -> None:
         workflow = _load_workflow(workflow_path)
         assert isinstance(workflow, dict), workflow_path
         assert isinstance(workflow.get("jobs"), dict), workflow_path
-
-
-def test_codex_event_intake_replaces_legacy_pr_agent_trigger() -> None:
-    """
-    旧 PR-Agent 仅保留手工入口，Issue/PR 自动分析统一交给 Codex 事件桥。
-    """
-    legacy_workflow = _load_workflow(PR_AGENT_WORKFLOW)
-    assert set(legacy_workflow["on"]) == {"workflow_dispatch"}
-
-    workflow = _load_workflow(CODEX_EVENT_WORKFLOW)
-    assert "issues" in workflow["on"]
-    assert "pull_request_target" in workflow["on"]
-    assert workflow["permissions"] == {"actions": "write", "contents": "read"}
-    steps = workflow["jobs"]["dispatch"]["steps"]
-    assert len(steps) == 1
-    dispatch_step = steps[0]
-    assert "gh workflow run" in dispatch_step["run"]
-    assert "OPENAI_API_KEY" not in dispatch_step["run"]
-    assert "TELEGRAM_BOT_TOKEN" not in dispatch_step["run"]
 
 
 def test_release_uses_github_cli_for_tag_and_release_lifecycle() -> None:
@@ -473,6 +453,9 @@ def test_release_gate_only_publishes_changed_versions(tmp_path: Path) -> None:
     output_file = tmp_path / "output"
 
     def detect(event_name: str, content: str) -> str:
+        """
+        用指定事件和版本文件运行发布门禁，返回工作流输出。
+        """
         version_file.write_text(content, encoding="utf-8")
         output_file.write_text("", encoding="utf-8")
         subprocess.run(

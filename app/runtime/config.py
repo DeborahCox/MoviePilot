@@ -326,6 +326,8 @@ class ConfigModel(BaseModel):
     HOST: str = Field(default="0.0.0.0", description='API监听地址')
     PORT: int = Field(default=3001, description='API监听端口')
     NGINX_PORT: int = Field(default=3000, description='前端监听端口')
+    MDNS_ENABLED: bool = Field(default=True, description='启用电视端局域网自动发现，重启生效')
+    MDNS_NAME: str = Field(default="MoviePilot", description='电视端局域网发现显示的实例名，重启生效')
     CONFIG_DIR: Optional[str] = Field(default=None, description='配置文件目录')
     MOVIEPILOT_SAFE_MODE: bool = Field(default=False, description='安全模式，仅保留核心 API，跳过插件、调度器、监控、命令和工作流等扩展启动项')
     BTRFS_FSID_DEDUP: bool = Field(default=False, description='是否启用 Btrfs FSID 子卷容量去重（仅 Linux amd64/arm64）')
@@ -658,7 +660,7 @@ class ConfigModel(BaseModel):
     SUBSCRIBE_STATISTIC_SHARE: bool = Field(default=True, description='订阅数据共享')
     SUBSCRIBE_SEARCH: bool = Field(default=False, description='订阅搜索开关')
     SUBSCRIBE_SEARCH_INTERVAL: int = Field(default=24, description='订阅搜索时间间隔（小时）')
-    LOCAL_EXISTS_SEARCH: bool = Field(default=True, description='检查本地媒体库是否存在资源开关')
+    LOCAL_EXISTS_SEARCH: bool = Field(default=True, description='未指定媒体服务器时按整理目录和命名模板检查文件，不影响已配置的本地媒体库查重')
 
     # 站点配置
     SITEDATA_REFRESH_INTERVAL: int = Field(default=6, description='站点数据刷新间隔（小时）')

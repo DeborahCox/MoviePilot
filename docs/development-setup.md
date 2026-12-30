@@ -297,9 +297,7 @@ free-threaded 构建使用 `METEORJSON_BUILD_FREETHREADED=1`。该分支维护�
 Docker 镜像直接基于官方基础镜像构建，只安装应用运行所需的系统依赖；不运行镜像漏洞扫描，
 也不为扫描结果刷新系统包、删除基础镜像自带工具或维护漏洞忽略清单。正式版和 Beta 均直接构建
 并发布标准版与 free-threaded 版的双架构镜像。应用锁定依赖仍按上述流程审计。
-两种镜像的原标签使用 gzip。支持 OCI Zstandard 的客户端还可在标签后加 `-zstd`，
-例如 `latest-zstd` 和 `beta-zstd`。两种压缩格式共用同一份运行文件，切换时可能需要重新下载已有层。
-旧版 NAS 或镜像代理若不支持这种格式，请继续使用原标签。
+镜像使用 gzip 压缩并沿用正式版和 Beta 的标准标签。
 
 飞书通道使用宿主自带的客户端。直接导入 `lark_oapi` 的插件需在自己的 `requirements.txt`
 中声明 `lark-oapi`。AVIF 图片使用 Pillow 自带的编解码器，自行编译 Pillow 时需启用 AVIF 支持。
@@ -428,3 +426,10 @@ Python 3.14 还会在平台支持时输出 C 栈；关闭 GIL 时只转储当前
 `tests/agent/security/test_agent_guardrail_controller.py` 保留 Hermes 原始循环规则的纯行为回归，
 `tests/agent/security/test_agent_guardrails.py` 使用真实 LangGraph 验证并行顺序、逐运行隔离、正常轮询、
 未知结果、尾部行动继续提示和流式停止交付。派生代码许可在 `app/agent/guardrails/LICENSE.hermes`。
+
+### 电视端局域网发现
+
+普通模式启动后，后端通过运行时依赖 `zeroconf` 在已启用的私有 IPv4 和链路本地网卡上发布 `_moviepilot._tcp.local.`，
+使用 `HOST` 对应的网卡和 API 端口 `PORT`（默认 3001）。回环地址和安全模式不广播。可在环境变量或
+`app.env` 中设置 `MDNS_ENABLED=false` 关闭，或用 `MDNS_NAME` 修改默认显示名 `MoviePilot`，重启生效。
+测试时模拟网卡和组播发布器，不在开发网络广播测试实例。

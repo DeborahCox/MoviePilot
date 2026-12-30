@@ -45,8 +45,8 @@ Entrypoints (app/api, app/command, app/monitor, app/scheduler, app/agent, app/wo
 | Package | Responsibility and Ownership Boundary |
 | --- | --- |
 | `app/foundation/` | Generic reflection, collection/text/time utilities and pure helpers independent of MoviePilot state |
-| `app/domain/` | Pure business rules — `meta/` and `metainfo.py` (title/release recognition), `projection/` (immutable TMDB/Douban/Bangumi/AniList to `MediaInfo` mappers imported directly by host callers instead of legacy `MediaInfo` setters), media identity source policy (`media.py`), music release/disc/cover rules (`music.py`), torrent identity and episode file selection (`torrent.py`), search collection rules (`search.py`), `classification/`, `plugin.py` and `chat.py` |
-| `app/application/` | Typed use-case services, deeply frozen snapshots and port `Protocol` definitions (`subscription/`, `history/`, `transfer/`, `download/`, `search/`, `site/`, `plugin/`, `security/`, `server/`, `chain/`, `outbox.py`, `agent.py`, `workflow.py`, `scheduling.py`, `commands.py`, `system.py`, `network.py`, `notification.py`, `mediaserver.py`, `rss.py`, `rules.py`) |
+| `app/domain/` | Pure business rules — `meta/` and `metainfo.py` (title/release recognition), `projection/` (immutable TMDB/Douban/Bangumi/AniList to `MediaInfo` mappers imported directly by host callers instead of legacy `MediaInfo` setters), media identity source policy (`media.py`), music release/disc/cover rules (`music.py`), torrent identity and episode file selection (`torrent.py`), bounded filter-rule conflict proof (`filtering.py`), search collection rules (`search.py`), `classification/`, `plugin.py` and `chat.py` |
+| `app/application/` | Typed use-case services, deeply frozen snapshots and port `Protocol` definitions (`subscription/`, `history/`, `transfer/`, `download/`, `search/`, `site/`, `plugin/`, `security/`, `server/`, `chain/`, `outbox.py`, `agent.py`, `workflow.py`, `scheduling.py`, `commands.py`, `filtering.py`, `rules.py`, `system.py`, `network.py`, `notification.py`, `mediaserver.py`, `rss.py`) |
 | `app/chain/` | Shared workflow orchestrators (`subscribe/`, `download/`, `transfer/`, `search/`, `media/` same-named packages plus focused chains and `_recognition.py`, `_messaging.py`, `_interaction.py`, `_music.py` mixins) |
 | `app/modules/` | Pluggable downloaders, media servers, metadata/lyrics sources, indexers, notifications and `filemanager` storages (shared boilerplate templates live in `app/modules/_base/`) |
 | `app/adapters/` | Technical I/O boundaries — `cache/backends.py` (Redis/file), `network/` (HTTP, browser, WebPush), `web/` (dynamic plugin route registry, correlation, priority, security and monitoring middleware/endpoints), `observability/` (telemetry exporters), `system/` (plugin package/dependency/health managers, resource installer, `rust.py` `moviepilot_rust` bridge, `code/`, display, timeout-guarded `fsproxy.py`) and `external/` (market transport, WeChat crypto and vendor clients) |
@@ -73,6 +73,14 @@ table access in `app/db/oper/webpush.py`, short transactions in
 `app/startup/composition/webpush.py`. `app/runtime/webpush.py` retains only the
 ownerless legacy process ABI; canonical personal and management delivery must
 not read it or infer persistent owners from it.
+
+The existing expression parser remains in `app/application/rules.py`. The rule
+use case in `app/application/filtering.py` validates complete configuration
+snapshots, projects stable identities, and converts expressions through that
+parser into immutable inputs for the bounded pure proof in
+`app/domain/filtering.py`. Rule mutations share one transaction service so
+settings, REST, and Agent writes enforce the same rule. Runtime owns the bounded
+analysis cache; startup injects it.
 
 ### Naming and Package Root Discipline
 
@@ -138,6 +146,8 @@ not read it or infer persistent owners from it.
   separate business worker pool or own a second refresh queue.
 
 ### Module and Agent Layer
+
+- `app/modules/localmedia/` owns request-scoped local library browsing, version grouping and playback authorization. Only the host may dispatch `mediaserver_user_library`. The API owns HTTP resource responses, the system adapter owns files and FFmpeg, and member watch history remains in `app/application/localwatch.py`.
 
 - `app/modules/` implementations must not import other modules or chains
   directly — cross-module coordination belongs in a chain, and shared value
@@ -368,7 +378,6 @@ or import change.
 
 消息渠道公共应用包拥有用例、事务/revision、通用规则匹配、受众、时间和 Outbox。其包端口描述模块事实；平台身份解析、凭据、地址校验/编码、专属配置、诊断、缓存与特殊分段由 `app/modules/<provider>/channel.py` 及既有客户端实现。`CapabilityRegistry` 的清单扩展只提供事实，不授予权限。仓储接收规范身份，启动层只编排生命周期。历史升级使用固定离线 `database/legacy` 格式，不调用运行目录或网络。职责表、调用链及可执行约束见[平台边界](../channel-refactor/platform-boundaries.md)。
 
-消息传输类型可以使用 `platform:<id>` 独立扩展；provider 负责协议，连接 ID/namespace 负责归属，私有入口证明负责认证事实。宿主网页类型不能被外部模块用于跳过授权。已认证 SDK 解析必须固定清单中的宿主模块，不能通过全局 parser 或插件猜测 owner。平台格式约束与统一安全政策详见[边界补齐](../channel-refactor/platform-boundaries-completion.md)。
-
+消息传输类型可以使用 `platform:<id>` 独立扩展；provider 负责协议，连接 ID/namespace 负责归属，私有入口证明负责认证事实。宿主网页类型不能被外部模块用于跳过授权。已认证 SDK 解析必须固定清单中的宿主模块，不能通过全局 parser 或插件猜测 owner。平台格式约束与统一安全政策详见[统一政策与平台约束](../channel-refactor/platform-boundaries.md#统一政策与平台约束)。
 
 渠道公共类型契约由 `app.sdk.channel` v1 精确重导出现有 Protocol/模型；canonical 宿主不反向导入 SDK。可信绑定、私有证明、接收器注入及运行装配不得进入普通插件 SDK。宿主 SDK 入口禁止回退旧 HTTP helper；旧导入仅由兼容清单指向唯一显式 HTTP 实现。`channel_platforms.py` 同时约束这两条边界；注册版本声明不赋予宿主身份或成员权限。接入清单、v1 承诺及兼容退出条件见[SDK 边界](../channel-refactor/sdk-boundaries.md)。
