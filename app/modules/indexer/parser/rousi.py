@@ -308,7 +308,7 @@ class RousiSiteUserInfo(SiteParserBase):
             return None
         try:
             payload = res.json()
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             logger.warning(f"{self._site_name} 站点消息响应不是有效 JSON")
             return None
         return payload if isinstance(payload, dict) else None
