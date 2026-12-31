@@ -99,7 +99,7 @@ jobs:
 
           # 预检冲突：仅用于 PR 说明，不在 CI 内提交冲突标记
           MT=$(git merge-tree --write-tree --name-only origin/v3 "$RELEASE_SHA" 2>/dev/null || true)
-          CONFLICTS=$(printf '%s\n' "$MT" | tail -n +2 | sed '/^$/d' | head -50)
+          CONFLICTS=$(printf '%s\n' "$MT" | awk 'NR>1 && /^[^[:space:]]/ && $0 !~ /^(Auto-merging|CONFLICT|Merge|Added|Removed|Changed|warning:|hint:)/ {print}' | head -50)
           if [[ -n "${CONFLICTS}" ]]; then
             echo "Predicted conflicts:"; printf '%s\n' "${CONFLICTS}"
           else
