@@ -485,7 +485,7 @@ def _pattern(source: str, budget: _Budget) -> _Pattern:
         if parser.unicode_sensitive:
             return _Pattern(parsed.branches, False, parsed.valid)
         return parsed
-    except re.error, ValueError, OverflowError, RecursionError, AttributeError:
+    except (re.error, ValueError, OverflowError, RecursionError, AttributeError):
         return invalid
 
 
@@ -521,7 +521,7 @@ def _interval(value: object, field_name: str, budget: _Budget) -> Optional[tuple
             return (lower, math.inf) if math.isfinite(lower) else None
         else:
             return None
-    except ValueError, TypeError:
+    except (ValueError, TypeError):
         return None
     return (lower, upper) if math.isfinite(lower) and math.isfinite(upper) else None
 
@@ -603,7 +603,7 @@ def _factor_reasons(rules: Mapping[str, Mapping[str, object]], unknown: set[str]
         budget.spend(len(str(value)))
         try:
             numeric_factors[rule_id] = float(str(value))
-        except TypeError, ValueError, OverflowError:
+        except (TypeError, ValueError, OverflowError):
             unknown.add(rule_id)
     finite_factors = {rule_id: value for rule_id, value in numeric_factors.items() if math.isfinite(value)}
     ids = sorted(finite_factors)
@@ -787,7 +787,7 @@ def _reason_message(reason: _Reason) -> str:
         return f"规则 {', '.join(reason.rule_ids)} 同时被要求成立与不成立"
     try:
         detail = json.loads(reason.detail)
-    except TypeError, json.JSONDecodeError:
+    except (TypeError, json.JSONDecodeError):
         return "当前 AND 分支存在确定矛盾"
     if reason.code == "rule_declared_conflict":
         return f"同一互斥组「{detail.get('conflict_group', '')}」不能同时选择多条规则"

@@ -46,6 +46,7 @@ from app.api.dependencies.auth import (
     get_user_service,
     require_operation_token,
     require_web_operation,
+    require_web_operation_async,
 )
 from app.api.dependencies.history import (
     get_mediaserver_favorite_service,
@@ -72,7 +73,10 @@ from app.api.response import (
     CompatiblePageParam,
     ResponseAPIRouter,
 )
-from app.application.configuration import get_chain_runtime_config_snapshot
+from app.application.configuration import (
+    get_chain_runtime_config_snapshot,
+    get_configured_system_config,
+)
 from app.application.danmaku import is_danmaku_enabled
 from app.application.image import WallpaperHelper
 from app.application.mediaserver import (
@@ -105,6 +109,7 @@ from app.application.playback import (
     save_user_mediaserver_credential,
 )
 from app.application.playbackcontrol import PlaybackDenied, PlaybackSnapshot, local_playback
+from app.application.security.acl import filter_allowed_configs, is_instance_allowed
 from app.application.security.user import UserService
 from app.application.storage import StorageHelper, StorageModuleCallPolicy, StorageSnapshot, storage_module_invocation
 from app.application.subscription.cards import match_library_candidate
@@ -161,7 +166,7 @@ from app.schemas.response import Response as _SchemaResponse
 from app.schemas.system import MediaServerConf as _SchemaMediaServerConf
 from app.schemas.tmdb import TmdbEpisode as _SchemaTmdbEpisode
 from app.schemas.token import TokenPayload as _SchemaTokenPayload
-from app.schemas.types import MediaSource, MediaType
+from app.schemas.types import MediaSource, MediaType, SystemConfigKey
 
 router = ResponseAPIRouter()
 
@@ -171,17 +176,97 @@ require_library_image = require_operation_token("library.browse", resource=True)
 require_library_stream = require_operation_token("library.browse", stream=True)
 
 
-def _configured_stream_hosts(path: Optional[Path], *, include_media_servers: bool = False) -> set[str]:
+def _user_acl(userinfo: Any) -> tuple[Any, bool]:
+    """
+    从令牌载荷中提取 ACL 判断所需的用户名与超级用户标记。
+
+    令牌载荷为可选字段，缺省值按普通用户处理。
+    """
+    return getattr(userinfo, "username", None), bool(getattr(userinfo, "super_user", False))
+
+
+def _visible_mediaserver_names(userinfo: Any) -> list[str]:
+    """
+    返回当前用户可见的媒体服务器配置名，供需要遍历实例的端点使用。
+    """
+    username, is_superuser = _user_acl(userinfo)
+    return [
+        config.name
+        for config in filter_allowed_configs(
+            get_mediaserver_configs(), username=username, is_superuser=is_superuser
+        )
+        if config.name
+    ]
+
+
+def _mediaserver_name_allowed(server: Optional[str], userinfo: Any) -> bool:
+    """
+    判断结果中携带的媒体服务器配置名是否对当前用户可见。
+
+    配置中不存在的实例名交由下游按既有逻辑处理，不改变原有错误语义。
+    """
+    if not server:
+        return True
+    username, is_superuser = _user_acl(userinfo)
+    config = next(
+        (config for config in get_mediaserver_configs() if getattr(config, "name", None) == server),
+        None,
+    )
+    if config is None:
+        return True
+    return is_instance_allowed(config, username=username, is_superuser=is_superuser)
+
+
+def _require_mediaserver_access(server: Optional[str], userinfo: Any) -> None:
+    """
+    校验显式指定的媒体服务器实例是否对当前用户可见。
+
+    只对配置中确实存在的实例生效：未配置的实例名交由下游按既有逻辑处理，
+    不改变原有错误语义；已配置但当前用户无权访问的实例统一返回 404，不泄露
+    实例存在性。省略实例名时不在此处拦截，由调用方遍历时按可见名单过滤。
+
+    :param server: 请求指定的媒体服务器配置名
+    :param userinfo: 已验证的访问令牌载荷
+    :raises HTTPException: 指定实例存在但当前用户无权访问时
+    """
+    if not server:
+        return
+    username, is_superuser = _user_acl(userinfo)
+    configs = get_mediaserver_configs()
+    target = next((config for config in configs if getattr(config, "name", None) == server), None)
+    if target is None:
+        return
+    if not is_instance_allowed(target, username=username, is_superuser=is_superuser):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到媒体服务器条目")
+
+
+def _configured_stream_hosts(
+    path: Optional[Path],
+    *,
+    include_media_servers: bool = False,
+    username: Any = None,
+    is_superuser: bool = False,
+) -> set[str]:
     """
     从应用层配置读取允许 STRM 使用的媒体服务器和云存储主机。
 
+    媒体服务器白名单按当前用户可见实例生成，避免受限实例通过流代理端点
+    间接访问。未传用户信息时仅保留对所有人开放的实例，保持拒绝优先。
+
     :param path: 可选的本机文件或 STRM 文件路径
     :param include_media_servers: 是否允许代理已配置媒体服务器的原始流地址
-    :return: 管理员明确配置的主机名集合
+    :param username: 当前用户名
+    :param is_superuser: 当前用户是否为超级用户
+    :return: 当前用户可见且由管理员明确配置的主机名集合
     """
     if not include_media_servers and (not path or path.suffix.casefold() != ".strm"):
         return set()
-    return _configured_media_stream_hosts(get_mediaserver_configs(), StorageHelper.get_storagies())
+    configs = filter_allowed_configs(
+        get_mediaserver_configs(),
+        username=username,
+        is_superuser=is_superuser,
+    )
+    return _configured_media_stream_hosts(configs, StorageHelper.get_storagies())
 
 
 def _find_stream_item(
@@ -434,7 +519,11 @@ def _manifest_playback(
     trime = getattr(_find_mediaserver_config(server), "type", None) == "trimemedia"
     if not trime:
         try:
-            _playback_source(server, item_id, item, path, media_source_id=source_id)
+            username, is_superuser = _user_acl(user)
+            _playback_source(
+                server, item_id, item, path, media_source_id=source_id,
+                username=username, is_superuser=is_superuser,
+            )
         except HTTPException as exc:
             if not (strm_url and exc.status_code == status.HTTP_501_NOT_IMPLEMENTED):
                 raise
@@ -460,6 +549,8 @@ def _playback_source(
     path: Optional[Path],
     media_source_id: Optional[str] = None,
     *,
+    username: Any = None,
+    is_superuser: bool = False,
     play_session_id: Optional[str] = None,
     user_token: Optional[str] = None,
 ) -> tuple[str, Path | str, set[str]]:
@@ -473,6 +564,8 @@ def _playback_source(
     :param item: 已授权的媒体服务器条目
     :param path: 可选的本机媒体文件路径
     :param media_source_id: 可选指定多版本媒体源标识
+    :param username: 当前用户名，用于过滤媒体服务器主机白名单
+    :param is_superuser: 当前用户是否为超级用户
     :param play_session_id: 可选上游播放会话标识
     :param user_token: 可选用户绑定的访问令牌
     :return: 流来源类型、文件路径或上游 URL，以及允许的已配置主机名
@@ -493,13 +586,15 @@ def _playback_source(
             else chain.get_stream_url(server, itemid, item.item_type)
         )
         if upstream:
-            hosts = _configured_stream_hosts(path, include_media_servers=True)
+            hosts = _configured_stream_hosts(
+                path, include_media_servers=True, username=username, is_superuser=is_superuser
+            )
             return "server", _validate_stream_url(upstream, configured_hosts=hosts), hosts
     if not path:
         if isinstance(item.note, dict) and isinstance(item.note.get("storage_file_item"), dict):
             return "storage", itemid, set()
         raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="媒体服务器不支持文件流且本地文件不可读取")
-    hosts = _configured_stream_hosts(path)
+    hosts = _configured_stream_hosts(path, username=username, is_superuser=is_superuser)
     source_type, source = _stream_source(path, hosts)
     return source_type, source, hosts
 
@@ -665,6 +760,8 @@ def _storage_stream_response(
     fileitem: _SchemaFileItem, range_header: Optional[str], *, head_only: bool,
     storage_snapshot: Optional[StorageSnapshot] = None,
     client_user_agent: Optional[str] = None,
+    username: Any = None,
+    is_superuser: bool = False,
 ) -> StreamingResponse:
     """
     在同一账号作用域内优先获取远端地址，再回退可随机读取的文件句柄。
@@ -674,6 +771,8 @@ def _storage_stream_response(
     :param head_only: 是否仅返回响应头
     :param storage_snapshot: 票据解析时已经核验的纯身份表；不可在回退时重新取样
     :param client_user_agent: 播放器请求头，存储未指定签链 UA 时透传给上游
+    :param username: 当前用户名，用于过滤媒体服务器主机白名单
+    :param is_superuser: 当前用户是否为超级用户
     :return: 保持 Range 语义的远端或可寻址文件响应
     :raises HTTPException: 两种能力均无法提供流时返回不支持状态
     """
@@ -682,7 +781,9 @@ def _storage_stream_response(
     with StorageModuleCallPolicy(fileitem.storage or "local", methods=(), snapshot=snapshot).reference_scope():
         return storage_stream_response(
             StorageChain(), fileitem, range_header, head_only=head_only,
-            hosts=lambda: _configured_stream_hosts(None, include_media_servers=True),
+            hosts=lambda: _configured_stream_hosts(
+                None, include_media_servers=True, username=username, is_superuser=is_superuser
+            ),
             client_user_agent=client_user_agent, proxy=_remote_stream_response,
         )
 
@@ -755,6 +856,7 @@ class _ConfiguredStream:
         """
         server, userinfo = self.server, self.user
         server_name, item, path = _resolve_stream_item(itemid, userinfo.sub, server=server)
+        _require_mediaserver_access(server_name, userinfo)
         is_audio = _is_audio_item(item, path)
         detail: Optional[_SchemaMediaServerItemDetail] = None
         item_path_is_strm = bool(item.path and item.path.strip().casefold().endswith(".strm"))
@@ -904,6 +1006,7 @@ class _ConfiguredStream:
         """
         server, userinfo = self.server, self.user
         server_name, item, path = _resolve_stream_item(itemid, userinfo.sub, server=server)
+        _require_mediaserver_access(server_name, userinfo)
         session_state = (
             get_playback_session_registry().get_for_stream(
                 play_session_id,
@@ -917,7 +1020,11 @@ class _ConfiguredStream:
         if "transcode" in request.query_params:
             return self._web_content(request, itemid, item, path, media_source_id, session_state)
         if server_name and session_state and session_state.server_type == "trimemedia":
-            target, hosts = _trime_session_source(server_name, media_source_id, session_state)
+            username, is_superuser = _user_acl(userinfo)
+            target, hosts = _trime_session_source(
+                server_name, media_source_id, session_state,
+                username=username, is_superuser=is_superuser,
+            )
             headers = _merge_stream_user_agent(session_state.upstream_headers, request.headers.get("user-agent"))
             return _remote_stream_response(target, request.headers.get("range"), hosts, extra_headers=headers,
                                            head_only=request.method == "HEAD")
@@ -942,7 +1049,10 @@ class _ConfiguredStream:
             except HTTPException as error:
                 if not path or error.status_code not in {status.HTTP_404_NOT_FOUND, status.HTTP_501_NOT_IMPLEMENTED}:
                     raise
-                configured_hosts = _configured_stream_hosts(path)
+                username, is_superuser = _user_acl(userinfo)
+                configured_hosts = _configured_stream_hosts(
+                    path, username=username, is_superuser=is_superuser
+                )
                 source_type, source = _stream_source(path, configured_hosts)
         if source_type == "storage":
             storage_note = item.note if isinstance(item.note, dict) else {}
@@ -950,8 +1060,10 @@ class _ConfiguredStream:
             if not isinstance(raw_storage_item, dict):
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到远端媒体文件")
             storage_file = _SchemaFileItem.model_validate(raw_storage_item)
+            username, is_superuser = _user_acl(userinfo)
             return _storage_stream_response(
                 storage_file, range_header, head_only=head_only, client_user_agent=client_user_agent,
+                username=username, is_superuser=is_superuser,
                 storage_snapshot=(StorageSnapshot.from_payload(storage_note["storage_identity"])
                                   if "storage_identity" in storage_note else None),
             )
@@ -979,8 +1091,10 @@ class _ConfiguredStream:
         """
         credential = (get_user_mediaserver_credential(self.user.username, server)
                       if session and server and self.user.username else None)
+        username, is_superuser = _user_acl(self.user)
         return _playback_source(
             server, itemid, item, path, media_source_id=source_id,
+            username=username, is_superuser=is_superuser,
             play_session_id=session.upstream_play_session_id if session else None,
             user_token=credential.token if credential else None,
         )
@@ -1011,7 +1125,11 @@ class _ConfiguredStream:
             按本次分片的有效时间段打开原片，流地址和上游认证信息仅留在媒体代理内。
             """
             if session.server_type == "trimemedia":
-                source, hosts = _trime_session_source(session.server, source_id, session)
+                username, is_superuser = _user_acl(self.user)
+                source, hosts = _trime_session_source(
+                    session.server, source_id, session,
+                    username=username, is_superuser=is_superuser,
+                )
                 kind = "server"
             else:
                 kind, original, hosts = self._original(session.server, itemid, item, path, source_id, session)
@@ -1032,6 +1150,7 @@ class _ConfiguredStream:
         """
         server, userinfo = self.server, self.user
         server_name, item, video_path = _resolve_stream_item(itemid, userinfo.sub, server=server)
+        _require_mediaserver_access(server_name, userinfo)
         upstream = (
             MediaServerChain().get_chapter_image_url(
                 server=server_name, item_id=item.item_id or itemid, index=index
@@ -1041,7 +1160,10 @@ class _ConfiguredStream:
         )
         if not upstream:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到章节缩略图")
-        hosts = _configured_stream_hosts(video_path, include_media_servers=True)
+        username, is_superuser = _user_acl(userinfo)
+        hosts = _configured_stream_hosts(
+            video_path, include_media_servers=True, username=username, is_superuser=is_superuser
+        )
         validated = _validate_stream_url(upstream, configured_hosts=hosts)
         return _remote_stream_response(validated, None, hosts)
 
@@ -1051,13 +1173,17 @@ class _ConfiguredStream:
         """
         server, userinfo = self.server, self.user
         server_name, item, video_path = _resolve_stream_item(itemid, userinfo.sub, server=server)
+        _require_mediaserver_access(server_name, userinfo)
         if subtitle_id.startswith("ms:") and server_name:
             upstream = MediaServerChain().get_subtitle_url(
                 server=server_name, item_id=item.item_id or itemid, subtitle_id=subtitle_id
             )
             if not upstream:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到媒体服务器字幕")
-            hosts = _configured_stream_hosts(video_path, include_media_servers=True)
+            username, is_superuser = _user_acl(userinfo)
+            hosts = _configured_stream_hosts(
+                video_path, include_media_servers=True, username=username, is_superuser=is_superuser
+            )
             validated = _validate_stream_url(upstream, configured_hosts=hosts)
             return _remote_stream_response(validated, request.headers.get("range"), hosts)
         if not video_path:
@@ -1069,7 +1195,8 @@ class _ConfiguredStream:
         """
         文件票据或外部服务器仅允许读取音频旁的同名歌词。
         """
-        _, item, audio_path = _resolve_stream_item(itemid, self.user.sub, server=self.server)
+        resolved_server, item, audio_path = _resolve_stream_item(itemid, self.user.sub, server=self.server)
+        _require_mediaserver_access(resolved_server, self.user)
         is_audio = _is_audio_item(item, audio_path)
         if not audio_path or not is_audio:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到音乐歌词")
@@ -1116,7 +1243,10 @@ class _ConfiguredMediaAccess:
         查询原媒体服务器的播放页，指定来源时禁止回退到同编号的其他服务器。
         """
         server = self.server
-        configs = get_mediaserver_configs()
+        username, is_superuser = _user_acl(self.user)
+        configs = filter_allowed_configs(
+            get_mediaserver_configs(), username=username, is_superuser=is_superuser
+        )
         if not configs:
             return _SchemaResponse(success=False, message="未配置媒体服务器")
         media_chain = MediaServerChain()
@@ -1154,6 +1284,8 @@ class _ConfiguredMediaAccess:
         result = chain.find_item(item_id, **options, query=MediaServerQueryOptions(fields=fields))
         if not result:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到已入库电视剧")
+        # fork ACL：旧链接未指定实例时可能命中受限实例，命中后同样按可见性拦截。
+        _require_mediaserver_access(result[0], self.user)
         return result[0], result[1], chain
 
     def identity(self, item_id: str) -> _SchemaMediaServerItem:
@@ -1385,6 +1517,9 @@ def _media_access(server: str | None, user: _SchemaTokenPayload, *, legacy_item:
     :param children: 选集时是否需要子项
     :return: 绑定当前账号的服务访问对象
     """
+    # fork ACL：显式指定实例时先做可见性校验，受限实例统一按 404 处理，不泄露存在性。
+    if server:
+        _require_mediaserver_access(server, user)
     provider = LocalMediaAccess.resolve(user, server, legacy_item=legacy_item, children=children)
     return provider or _ConfiguredMediaAccess(server, user)
 
@@ -1400,7 +1535,7 @@ def search_library(
     limit: int = Query(default=30, ge=1, le=50),
     server: Optional[str] = None,
     library_id: Optional[str] = None,
-    _: _SchemaTokenPayload = Depends(require_library),
+    userinfo: _SchemaTokenPayload = Depends(require_library),
 ) -> _SchemaResponse[List[_SchemaMediaServerPlayItem]]:
     """
     使用已配置媒体服务器自身的搜索接口查找电影、电视剧和音乐单曲。
@@ -1410,9 +1545,10 @@ def search_library(
     :param limit: 最多返回的结果数
     :param server: 可选媒体服务器配置名，限定单一服务器搜索
     :param library_id: 可选媒体库标识，限定单一媒体库内搜索
-    :param _: 已验证的访问令牌
+    :param userinfo: 已验证的访问令牌
     :return: 带海报、服务器来源和本地播放标识的媒体列表
     """
+    _require_mediaserver_access(server, userinfo)
     allowed_types = {MediaType.MOVIE.value, MediaType.TV.value, MediaType.MUSIC.value}
     default_types = [MediaType.MOVIE.value, MediaType.TV.value, MediaType.MUSIC.value]
     selected_types = list(
@@ -1421,8 +1557,36 @@ def search_library(
     if not selected_types:
         return _SchemaResponse(success=True, data=[])
     options = {key: value for key, value in (("server", server), ("library_id", library_id)) if value}
-    with media_library_scope(member=_):
-        results = MediaServerChain().search_library(keyword, selected_types, limit, **options)
+    chain = MediaServerChain()
+    if server:
+        with media_library_scope(member=userinfo):
+            results = chain.search_library(keyword, selected_types, limit, **options)
+        return _SchemaResponse(success=True, data=results or [])
+    # 省略 server 时只遍历当前用户可见实例，不触碰受限实例。
+    username, is_superuser = _user_acl(userinfo)
+    raw_configs = get_mediaserver_configs()
+    if not raw_configs:
+        # 未配置任何实例时保持上游语义：交由搜索链按当前全局状态直接搜索。
+        with media_library_scope(member=userinfo):
+            results = chain.search_library(keyword, selected_types, limit, **options)
+        return _SchemaResponse(success=True, data=(results or [])[:limit])
+    results = []
+    seen: set[tuple[Optional[str], str]] = set()
+    for config in filter_allowed_configs(raw_configs, username=username, is_superuser=is_superuser):
+        name = config.name
+        if not name:
+            continue
+        instance_kwargs = dict(options)
+        instance_kwargs["server"] = name
+        with media_library_scope(member=userinfo):
+            items = chain.search_library(keyword, selected_types, limit, **instance_kwargs)
+        for item in items or []:
+            key = (item.server, str(item.item_id))
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append(item)
+    results = results[:limit]
     return _SchemaResponse(success=True, data=results or [])
 
 
@@ -1498,12 +1662,15 @@ def _build_manifest_playback_routes(
     upstream_stream_url: Optional[str] = None
     if user_token:
         try:
+            username, is_superuser = _user_acl(userinfo)
             src_type, src_val, _ = _playback_source(
                 server_name,
                 item_id,
                 item,
                 path,
                 media_source_id=media_source_id,
+                username=username,
+                is_superuser=is_superuser,
                 play_session_id=session_state.upstream_play_session_id if session_state else None,
                 user_token=user_token,
             )
@@ -1630,6 +1797,7 @@ def music_stream_info(
 
 def _trime_session_source(
     server: str, source_id: Optional[str], session: PlaybackSessionState,
+    *, username: Any = None, is_superuser: bool = False,
 ) -> tuple[str, set[str]]:
     """
     只向当前配置的飞牛源站转发服务端会话，避免每个 Range 请求重新选版或暴露凭据。
@@ -1637,6 +1805,8 @@ def _trime_session_source(
     :param server: 媒体服务器名称
     :param source_id: 可选的显式版本
     :param session: 已核验成员及条目归属的服务端会话
+    :param username: 当前用户名，用于过滤媒体服务器主机白名单
+    :param is_superuser: 当前用户是否为超级用户
     :return: 经过同源验证的原始流地址和允许的主机
     :raises HTTPException: 版本或源站改变，或上游未返回可用会话
     """
@@ -1652,7 +1822,9 @@ def _trime_session_source(
             raise HTTPException(502, "飞牛播放地址不可用，请重新打开影片")
     except ValueError as exc:
         raise HTTPException(502, "飞牛服务地址异常") from exc
-    hosts = _configured_stream_hosts(None, include_media_servers=True)
+    hosts = _configured_stream_hosts(
+        None, include_media_servers=True, username=username, is_superuser=is_superuser
+    )
     target = _validate_stream_url(url, configured_hosts=hosts)
     return target, hosts
 
@@ -1796,7 +1968,7 @@ def stream_item_lyrics(
 )
 def episode_ids(
     itemid: str,
-    _: _SchemaTokenPayload = Depends(require_library),
+    userinfo: _SchemaTokenPayload = Depends(require_library),
     server: Optional[str] = None,
 ) -> _SchemaResponse[dict[int, dict[int, str]]]:
     """
@@ -1804,10 +1976,10 @@ def episode_ids(
 
     :param itemid: 媒体服务器中的电视剧系列条目标识
     :param server: 可选媒体服务器配置名，精确绑定搜索结果来源
-    :param _: 已验证的访问令牌
+    :param userinfo: 已验证的访问令牌
     :return: 季号到集号及其可播放条目标识的映射
     """
-    source = _media_access(server, _, legacy_item=itemid, children=True)
+    source = _media_access(server, userinfo, legacy_item=itemid, children=True)
     return _SchemaResponse(success=True, data=source.episodes(itemid))
 
 
@@ -1820,7 +1992,7 @@ def episode_metadata(
     itemid: str,
     season: int = Query(ge=0),
     server: Optional[str] = None,
-    _: _SchemaTokenPayload = Depends(require_library),
+    userinfo: _SchemaTokenPayload = Depends(require_library),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> _SchemaResponse[list[_SchemaTmdbEpisode]]:
@@ -1830,13 +2002,13 @@ def episode_metadata(
     :param itemid: 媒体服务器中的系列条目标识
     :param season: 媒体服务器的原生季号，0 表示特别篇
     :param server: 搜索结果提供的媒体服务器配置名称
-    :param _: 已验证的访问令牌
+    :param userinfo: 已验证的访问令牌
     :param page: 兼容分页参数，省略时返回该季全部展示信息
     :param count: 兼容分页大小，由统一响应路由处理显式分页窗口
     :return: 该季的可选展示信息；缺少明确 TMDB 身份时为空，不改变可播放集映射
     :raises HTTPException: 系列条目不存在时返回 404
     """
-    item = _media_access(server, _, legacy_item=itemid).identity(itemid)
+    item = _media_access(server, userinfo, legacy_item=itemid).identity(itemid)
     source, media_id = resolve_media_identity(media=item)
     if source != MediaSource.TMDB or not media_id or not media_id.isdigit():
         return _SchemaResponse(success=True, data=[])
@@ -1852,7 +2024,7 @@ def episode_metadata(
 def season_episode_ids(
     itemid: str,
     season: int,
-    _: _SchemaTokenPayload = Depends(require_library),
+    userinfo: _SchemaTokenPayload = Depends(require_library),
     server: Optional[str] = None,
 ) -> _SchemaResponse[dict[int, str]]:
     """
@@ -1861,10 +2033,10 @@ def season_episode_ids(
     :param itemid: 媒体服务器中的电视剧系列条目标识
     :param season: 季号，特别篇使用 0
     :param server: 可选媒体服务器配置名，精确绑定搜索结果来源
-    :param _: 已验证的访问令牌
+    :param userinfo: 已验证的访问令牌
     :return: 集数到已入库单集条目标识的映射
     """
-    source = _media_access(server, _, legacy_item=itemid, children=True)
+    source = _media_access(server, userinfo, legacy_item=itemid, children=True)
     return _SchemaResponse(success=True, data=source.episodes(itemid, season).get(season, {}))
 
 
@@ -1895,19 +2067,19 @@ def _require_mediaserver_result(result: Optional[List[Any]]) -> List[Any]:
     response_model=_SchemaResponse[_SchemaMediaServerPlayData],
 )
 def play_item(
-    itemid: str, _: _SchemaTokenPayload = Depends(require_library), server: Optional[str] = None,
+    itemid: str, userinfo: _SchemaTokenPayload = Depends(require_library), server: Optional[str] = None,
 ) -> _SchemaResponse[dict[str, Any]]:
     """
     在已授权的媒体库中解析规范条目编号及播放地址，兼容未携带来源的旧链接。
 
     :param itemid: 当前条目或合并前的兼容编号
-    :param _: 已验证成员身份
+    :param userinfo: 已验证成员身份
     :param server: 已入库状态返回的媒体服务名称，指定时不跨服务回退
     :return: 播放页面或未找到的业务响应
     """
     if not itemid:
         return _SchemaResponse(success=False, message="参数错误")
-    return _media_access(server, _, legacy_item=itemid).play(itemid)
+    return _media_access(server, userinfo, legacy_item=itemid).play(itemid)
 
 
 @router.get(
@@ -1923,7 +2095,7 @@ async def exists_local(
     media_id: Optional[str] = None,
     season: Optional[int] = None,
     service: MediaServerQueryService = Depends(get_mediaserver_query_service),
-    _: _SchemaTokenPayload = Depends(require_operation_token("library.exists")),
+    userinfo: _SchemaTokenPayload = Depends(require_operation_token("library.exists")),
 ) -> Any:
     """
     判断本地是否存在
@@ -1954,14 +2126,14 @@ async def exists_local(
         if enabled_servers is not None:
             find_kwargs["servers"] = enabled_servers
         found = await service.find_item(**find_kwargs)
-    if not found and getattr(_, "sub", None):
+    if not found and getattr(userinfo, "sub", None):
         kind = MediaType.from_agent(mtype or "") or next((t for t in MediaType if t.value == mtype), None)
         target = MediaStatusQuery(title=meta.name if meta else None, year=year, mtype=kind,
                                   media_source=media_source, media_id=media_id, season=season)
-        rows = await member_candidates(_, {media_id} if media_id else set(), {target.title} if target.title else set())
+        rows = await member_candidates(userinfo, {media_id} if media_id else set(), {target.title} if target.title else set())
         if local := match_library_candidate(target, rows):
             ret_info = {"id": local.item_id, "server": local.server}
-    if found and found.item_id:
+    if found and found.item_id and _mediaserver_name_allowed(found.server, userinfo):
         ret_info = {"id": found.item_id}
         # 条目标识只在所属服务器内唯一；旧缓存缺少服务器名称时省略该键，不输出空值
         if found.server:
@@ -1974,26 +2146,47 @@ async def exists_local(
     summary="查询已存在的剧集信息（媒体服务器）",
     response_model=_SchemaMediaServerExistingEpisodes,
 )
-def exists(media_in: _SchemaMediaInfo, _: _SchemaTokenPayload = Depends(require_library)) -> Any:
+def exists(
+    media_in: _SchemaMediaInfo, userinfo: _SchemaTokenPayload = Depends(require_library)
+) -> Any:
     """
-    根据媒体信息查询媒体库已存在的剧集信息
+    根据媒体信息查询媒体库已存在的剧集信息，只遍历当前用户可见实例。
     """
     # 转化为媒体信息对象
     mediainfo = MediaInfo()
     mediainfo.from_dict(media_in.model_dump())
-    with media_library_scope(member=_):
-        if available(_) or member_library_restricted():
+    username, is_superuser = _user_acl(userinfo)
+    seasons: dict[int, list[int]] = {}
+    with media_library_scope(member=userinfo):
+        if available(userinfo) or member_library_restricted():
             try:
                 existsinfo = DownloadChain().existing_media(mediainfo)
             except MediaServerQueryError as exc:
                 raise HTTPException(503, "媒体库查询未完成，请稍后重试") from exc
+            seasons = dict(existsinfo.seasons or {}) if existsinfo else {}
         else:
-            existsinfo = MediaServerChain().media_exists(
-                mediainfo=mediainfo, query=MEDIA_SERVER_EXISTENCE_QUERY
-            )
-    if not existsinfo:
+            # 只遍历当前用户可见实例，不触碰受限实例。
+            chain = MediaServerChain()
+            for server_name in (
+                c.name
+                for c in filter_allowed_configs(
+                    get_mediaserver_configs(), username=username, is_superuser=is_superuser
+                )
+                if c.name
+            ):
+                existsinfo = chain.media_exists(
+                    mediainfo=mediainfo, server=server_name, query=MEDIA_SERVER_EXISTENCE_QUERY
+                )
+                if not existsinfo:
+                    continue
+                for season, episodes in (existsinfo.seasons or {}).items():
+                    merged_season = seasons.setdefault(season, [])
+                    for episode in episodes or []:
+                        if episode not in merged_season:
+                            merged_season.append(episode)
+    if not seasons:
         return {}
-    seasons = existsinfo.seasons or {}
+    seasons = {season: sorted(episodes) for season, episodes in seasons.items()}
     if media_in.season is not None:
         return {media_in.season: seasons.get(media_in.season) or []}
     return seasons
@@ -2006,12 +2199,14 @@ def exists(media_in: _SchemaMediaInfo, _: _SchemaTokenPayload = Depends(require_
     openapi_extra={COLLECTION_PAGINATION_OPENAPI_KEY: True},
 )
 def not_exists(
-    media_in: _SchemaMediaInfo, _: _SchemaTokenPayload = Depends(require_library),
+    media_in: _SchemaMediaInfo, userinfo: _SchemaTokenPayload = Depends(require_library),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
     """
-    根据媒体信息查询缺失电影/剧集，媒体类型兼容英文与中文值
+    根据媒体信息查询缺失电影/剧集，媒体类型兼容英文与中文值。
+
+    存在性计算只覆盖当前用户可见的媒体服务器，避免受限实例影响缺集结果。
     """
     # 媒体信息
     meta = MetaInfo(title=media_in.title or "")
@@ -2028,9 +2223,10 @@ def not_exists(
     # 复用已解析的类型，避免领域对象再次将 Agent 英文值按中文枚举解析。
     mediainfo.from_dict({**media_in.model_dump(), "type": mtype})
     try:
-        with media_library_scope(member=_):
+        with media_library_scope(member=userinfo):
             exist_flag, no_exists = DownloadChain().get_no_exists_info(
                 meta=meta, mediainfo=mediainfo, raise_on_query_failure=True,
+                server_names=_visible_mediaserver_names(userinfo),
             )
     except MediaServerQueryError as exc:
         raise HTTPException(503, "媒体库查询未完成，请稍后重试") from exc
@@ -2613,7 +2809,18 @@ def item_detail(
     :raises HTTPException: 未找到条目时返回 404
     """
     with media_library_scope(member=userinfo):
-        servers = [server] if server else [c.name for c in get_mediaserver_configs() if c.name]
+        if server:
+            _require_mediaserver_access(server, userinfo)
+            servers = [server]
+        else:
+            username, is_superuser = _user_acl(userinfo)
+            servers = [
+                config.name
+                for config in filter_allowed_configs(
+                    get_mediaserver_configs(), username=username, is_superuser=is_superuser
+                )
+                if config.name
+            ]
     for server_name in servers:
         try:
             with _media_access(server_name, userinfo).browse() as (reader, user_options):
@@ -3020,18 +3227,53 @@ def edit_local_libraries(
     summary="查询可用媒体服务器",
     response_model=List[_SchemaServiceClientInfo],
 )
-def clients(
-    _: _SchemaTokenPayload = Depends(require_library),
+async def clients(
+    current_user: Any = Depends(require_library),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
     """
-    查询已启用的媒体服务器名称与类型。
+    查询当前用户可见的已启用媒体服务器名称与类型。
 
-    :param _: 已验证的访问令牌
+    外部实例按允许访问用户名过滤；内建本地媒体库仅在成员拥有授权目录时
+    投影为保留名称的本地服务，并且不能被同名外部配置接替。
+
+    :param current_user: 已验证的访问令牌或当前已激活用户，用于按允许访问用户名过滤
     :param page: 兼容客户端的分页参数，此接口不据此分页
     :param count: 兼容客户端的数量参数，此接口不据此截断
-    :return: 已启用媒体服务器的名称和类型列表
+    :return: 当前用户可见的已启用媒体服务器的名称和类型列表
     """
-    with media_library_scope(member=_):
-        return [{"name": conf.name, "type": conf.type} for conf in get_mediaserver_configs()]
+    username = getattr(current_user, "username", None) or getattr(current_user, "name", None)
+    is_superuser = bool(
+        getattr(current_user, "super_user", False) or getattr(current_user, "is_superuser", False)
+    )
+    sub = getattr(current_user, "sub", None)
+    if sub is None:
+        sub = getattr(current_user, "id", None)
+    member = _SchemaTokenPayload(sub=sub, username=username, super_user=is_superuser)
+    with media_library_scope(member=member):
+        configs = get_mediaserver_configs()
+    if configs:
+        return [
+            {"name": conf.name, "type": conf.type}
+            for conf in configs
+            if conf.name
+            and conf.type
+            and is_instance_allowed(conf, username=username, is_superuser=is_superuser)
+        ]
+    mediaservers: List[dict[str, object]] = get_configured_system_config().get(SystemConfigKey.MediaServers)
+    if mediaservers:
+        visible = []
+        for d in mediaservers:
+            if not d.get("enabled"):
+                continue
+            if d.get("name") == LOCAL_MEDIA_SERVER:
+                continue
+            if is_instance_allowed(
+                d,
+                username=username,
+                is_superuser=is_superuser,
+            ):
+                visible.append({"name": d.get("name"), "type": d.get("type")})
+        return visible
+    return []

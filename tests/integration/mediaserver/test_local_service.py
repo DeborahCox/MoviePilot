@@ -533,19 +533,19 @@ async def test_discovery_and_play_links_follow_membership(standalone: SimpleName
         checks.setattr(library._CardPages, "_cache", Mock(side_effect=AssertionError("发现页读取了卡片块")))
         movie, show, other, *missing = await discovery.media_status(queries, status, actor)
         assert len(missing) == 47 and all(row.item_id is None for row in missing)
-        result = await endpoints.exists_local(mtype="电影", media_source=MediaSource.TMDB, media_id="91", service=external, _=user)
+        result = await endpoints.exists_local(mtype="电影", media_source=MediaSource.TMDB, media_id="91", service=external, userinfo=user)
     assert movie.server == library.SERVER and movie.item_id and not show.item_id and not other.item_id
     assert result.data == {"item": {"id": movie.item_id, "server": library.SERVER}}
-    play = endpoints.play_item(movie.item_id, _=user, server=library.SERVER)
+    play = endpoints.play_item(movie.item_id, userinfo=user, server=library.SERVER)
     assert play.data["url"] == f"/media-library/play?item={movie.item_id}"
     actor.id = user.sub = 8
     movie2, show, other, *_ = await discovery.media_status(queries, status, actor)
     assert not movie2.item_id and show.item_id and not other.item_id
-    assert not endpoints.play_item(movie.item_id, _=user, server=library.SERVER).success
-    assert endpoints.play_item(show.item_id, _=user).data["url"] == f"/media-library/local?item={show.item_id}"
+    assert not endpoints.play_item(movie.item_id, userinfo=user, server=library.SERVER).success
+    assert endpoints.play_item(show.item_id, userinfo=user).data["url"] == f"/media-library/local?item={show.item_id}"
     state.config.write_text("[]")
     assert not any(row.item_id for row in await discovery.media_status(queries, status, actor))
-    assert not endpoints.play_item(show.item_id, _=user, server=library.SERVER).success
+    assert not endpoints.play_item(show.item_id, userinfo=user, server=library.SERVER).success
 
 
 def test_discovery_uses_only_same_generation_and_preserves_title_matching(standalone: SimpleNamespace) -> None:

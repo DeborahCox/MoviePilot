@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from typing import Annotated, Any, List, Optional, Union
 
 import anyio
-from fastapi import Body, Depends, HTTPException
+from fastapi import Body, Depends, HTTPException, status
 
 from app.api.dependencies.auth import (
     get_current_download_viewer,
@@ -30,6 +30,7 @@ from app.application.download.admission import DownloadAuthorizationError, scope
 from app.application.download.organization import organize_existing_source
 from app.application.download.tasks import DownloadTaskMutationService
 from app.application.history import scoped_download_owner
+from app.application.security.acl import filter_allowed_configs, is_instance_allowed
 from app.application.security.authorization import get_channel_authorization
 from app.application.security.url import SecurityUtils
 from app.application.site.query import (
@@ -73,6 +74,30 @@ from app.schemas.types import (
 )
 
 router = ResponseAPIRouter()
+
+
+def _require_downloader_access(instance: Optional[str], current_user: Any) -> None:
+    """
+    写操作提交前校验目标下载器实例对当前用户可见。
+
+    只对配置中确实存在的实例生效；未配置的实例名交由下游按既有逻辑处理。
+    已配置但无权访问时返回 403，不向受限下载器提交任务。
+    """
+    if not instance:
+        return
+    downloaders = get_configured_system_config().get(SystemConfigKey.Downloaders) or []
+    target = next(
+        (config for config in downloaders if config.get("name") == instance),
+        None,
+    )
+    if target is None:
+        return
+    if not is_instance_allowed(
+        target,
+        username=getattr(current_user, "name", None),
+        is_superuser=bool(getattr(current_user, "is_superuser", False)),
+    ):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权访问该下载器")
 
 
 def _prepare_subtitle_download(
@@ -400,7 +425,25 @@ def _resolve_add_media(
 def current(name: Optional[str] = None, _: ApiPrincipal = Depends(get_current_download_viewer), page: CompatiblePageParam = None, count: CompatibleCountParam = None) -> Any:
     """
     管理员及下载管理权限用户查询全局下载任务，其余已授权用户仅查询自己发起的任务。
+
+    下载器实例按 ``allowed_users`` 过滤：显式指定无权实例时返回空列表，
+    省略实例名时仅返回来自可见实例的任务，避免按名探测受限下载器。
     """
+    downloaders = get_configured_system_config().get(SystemConfigKey.Downloaders)
+    visible_names = None
+    if downloaders:
+        visible_names = {
+            config.get("name")
+            for config in filter_allowed_configs(
+                downloaders,
+                username=getattr(_, "name", None),
+                is_superuser=bool(getattr(_, "is_superuser", False)),
+            )
+            if config.get("enabled")
+        }
+        if name is not None and name not in visible_names:
+            return []
+
     can_view_all = bool(
         _.is_superuser
         or (
@@ -408,11 +451,17 @@ def current(name: Optional[str] = None, _: ApiPrincipal = Depends(get_current_do
             and has_web_permission(False, getattr(_, "permissions", None), "manage", "manage.downloading")
         )
     )
+    # 渠道令牌与按用户名限定的账号都不得绕过下载器实例 ACL。
     if not can_view_all and getattr(_, "authorization_id", None):
         if not _.notification_identity:
             return []
-        return DownloadChain().downloading(name, owner_identity=_.notification_identity)
+        tasks = DownloadChain().downloading(name, owner_identity=_.notification_identity)
+        if visible_names is not None:
+            tasks = [task for task in tasks if getattr(task, "downloader", None) in visible_names]
+        return tasks
     tasks = DownloadChain().downloading(name)
+    if visible_names is not None:
+        tasks = [task for task in tasks if getattr(task, "downloader", None) in visible_names]
     return tasks if can_view_all else [task for task in tasks if task.username == _.name]
 
 
@@ -426,11 +475,13 @@ def download(
     torrent_in: _SchemaTorrentInfo,
     downloader: Annotated[str | None, Body()] = None,
     save_path: Annotated[str | None, Body()] = None,
+    download_category: Annotated[str | None, Body()] = None,
     current_user: ApiPrincipal = Depends(require_web_operation("download.add")),
 ) -> Any:
     """
     添加下载任务（含媒体信息）
     """
+    _require_downloader_access(downloader, current_user)
     mediainfo: MediaInfo | MusicInfo
     if isinstance(media_in, _SchemaMusicInfo):
         mediainfo = MusicInfo.from_dict(media_in.model_dump())
@@ -445,12 +496,18 @@ def download(
     # 手动下载始终使用选择的下载器
     torrentinfo.site_downloader = downloader
     # 上下文
-    context = Context(meta_info=metainfo, media_info=mediainfo, torrent_info=torrentinfo, origin_media=origin_media)
+    context = Context(
+        meta_info=metainfo,
+        media_info=mediainfo,
+        torrent_info=torrentinfo,
+        origin_media=origin_media,
+    )
     with _download_request_scope(current_user, "download.add"):
         did = DownloadChain().download_single(
             context=context,
             username=current_user.name,
             save_path=save_path,
+            download_category=download_category,
             source="Manual",
             user_specified=True,
         )
@@ -488,6 +545,8 @@ def download_artist_collection(
     :param current_user: 经过认证的操作用户，作为下载历史归属
     :return: 下载添加结果，成功时包含下载任务标识
     """
+    _require_downloader_access(downloader, current_user)
+    _require_downloader_access(torrent_in.site_downloader, current_user)
     name = artist_name.strip()
     identity = artist_id.strip()
     if not is_music_media_source(media_source):
@@ -540,11 +599,14 @@ def add(
     downloader: Annotated[str | None, Body()] = None,
     # 保存路径, 支持<storage>:<path>（如rclone:/MP, smb:/server/share/Movies）或已配置下载目录的名称（别名）
     save_path: Annotated[str | None, Body()] = None,
+    download_category: Annotated[str | None, Body()] = None,
     current_user: ApiPrincipal = Depends(require_web_operation("download.add")),
 ) -> Any:
     """
     添加下载任务（不含媒体信息）
     """
+    _require_downloader_access(downloader, current_user)
+    _require_downloader_access(torrent_in.site_downloader, current_user)
     metainfo, mediainfo, error = _resolve_add_media(
         torrent_in,
         media_source,
@@ -573,6 +635,7 @@ def add(
             username=current_user.name,
             downloader=downloader,
             save_path=save_path,
+            download_category=download_category,
             source="Manual",
             user_specified=True,
         )
@@ -660,6 +723,7 @@ def start(
     """
     由管理用户启动指定下载任务。
     """
+    _require_downloader_access(name, _)
     ret = DownloadChain().set_downloading(hashString, "start", name=name)
     return _SchemaResponse(success=True if ret else False)
 
@@ -673,6 +737,7 @@ def stop(
     """
     由管理用户暂停指定下载任务。
     """
+    _require_downloader_access(name, _)
     ret = DownloadChain().set_downloading(hashString, "stop", name=name)
     return _SchemaResponse(success=True if ret else False)
 
@@ -690,6 +755,7 @@ async def update_task(
     """
     由管理用户执行下载任务启停、标签、限速、Tracker 和保存位置修改。
     """
+    _require_downloader_access(payload.downloader, _)
     chain = DownloadChain()
     service = DownloadTaskMutationService(
         list_torrents=chain.list_torrents,
@@ -725,6 +791,7 @@ async def classify_source(
     """
     复用媒体识别链生成资源目录和根目录名，确认后仅通过下载器执行。
     """
+    _require_downloader_access(payload.downloader, _)
     chain = DownloadChain()
     try:
         data = await anyio.to_thread.run_sync(
@@ -741,21 +808,31 @@ async def classify_source(
     response_model=List[_SchemaServiceClientInfo],
 )
 async def clients(
-    _: ApiPrincipal = Depends(require_web_operation_async("download.clients")),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("download.clients")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
     """
-    查询已启用的下载器名称与类型。
+    查询当前用户可见的已启用下载器名称与类型。
 
-    :param _: 具备下载器查询权限的当前用户
+    :param current_user: 具备下载器查询权限的当前用户，用于按允许访问用户名过滤
     :param page: 兼容客户端的分页参数，此接口不据此分页
     :param count: 兼容客户端的数量参数，此接口不据此截断
-    :return: 已启用下载器的名称和类型列表
+    :return: 当前用户可见的已启用下载器的名称和类型列表
     """
     downloaders: List[dict[str, object]] = get_configured_system_config().get(SystemConfigKey.Downloaders)
     if downloaders:
-        return [{"name": d.get("name"), "type": d.get("type")} for d in downloaders if d.get("enabled")]
+        visible = []
+        for d in downloaders:
+            if not d.get("enabled"):
+                continue
+            if is_instance_allowed(
+                d,
+                username=current_user.name,
+                is_superuser=current_user.is_superuser,
+            ):
+                visible.append({"name": d.get("name"), "type": d.get("type")})
+        return visible
     return []
 
 
@@ -796,5 +873,6 @@ def delete(
     """
     由管理用户删除下载任务及其源文件。
     """
+    _require_downloader_access(name, _)
     ret = DownloadChain().remove_downloading(hashString, name=name)
     return _SchemaResponse(success=True if ret else False)

@@ -165,6 +165,133 @@ async def get_current_active_user_async(
     return current_user
 
 
+def _ensure_dashboard_permission(current_user: Any, feature: str | None = None) -> Any:
+    """
+    校验网页登录用户是否可以查看仪表盘及指定功能卡片。
+
+    :param current_user: 当前已认证激活用户
+    :param feature: 可选功能级权限键
+    :return: 通过校验的当前用户
+    """
+    if current_user.is_superuser:
+        return current_user
+    permissions = getattr(current_user, "permissions", None)
+    if has_web_permission(False, permissions, "dashboard", feature):
+        return current_user
+    raise HTTPException(status_code=403, detail="用户权限不足")
+
+
+def get_current_dashboard_viewer(current_user: Any = Depends(get_current_active_user)) -> Any:
+    """
+    返回具备仪表盘分类权限的激活用户。
+    """
+    return _ensure_dashboard_permission(current_user)
+
+
+def get_current_dashboard_media_viewer(current_user: Any = Depends(get_current_active_user)) -> Any:
+    """
+    返回可查看仪表盘媒体概览的激活用户。
+    """
+    return _ensure_dashboard_permission(current_user, "dashboard.media")
+
+
+def get_current_dashboard_runtime_viewer(current_user: Any = Depends(get_current_active_user)) -> Any:
+    """
+    返回可查看仪表盘资源概览的激活用户。
+    """
+    return _ensure_dashboard_permission(current_user, "dashboard.runtime")
+
+
+def get_current_dashboard_scheduler_viewer(current_user: Any = Depends(get_current_active_user)) -> Any:
+    """
+    返回可查看仪表盘后台服务的激活用户。
+    """
+    return _ensure_dashboard_permission(current_user, "dashboard.scheduler")
+
+
+def get_current_dashboard_recent_imports_viewer(current_user: Any = Depends(get_current_active_user)) -> Any:
+    """
+    返回可查看仪表盘最近整理卡片的激活用户。
+    """
+    return _ensure_dashboard_permission(current_user, "dashboard.recentImports")
+
+
+def get_current_dashboard_system_viewer(current_user: Any = Depends(get_current_active_user)) -> Any:
+    """
+    返回可查看仪表盘系统摘要的激活用户。
+    """
+    return _ensure_dashboard_permission(current_user, "dashboard.system")
+
+
+def _ensure_dashboard_feature_or_web_operation(
+    current_user: Any,
+    feature: str | None,
+    *operation_ids: str,
+) -> Any:
+    """
+    同时认可仪表盘功能权限与受控业务操作权限的并集校验。
+
+    先按 dashboard 分类及功能级权限判定，未满足时再按操作权限复核，
+    使成员统计、整理历史和下载信息在具备对应业务权限时仍可访问。
+
+    :param current_user: 当前已认证激活用户
+    :param feature: 仪表盘功能级权限键
+    :param operation_ids: 允许访问该接口的受控操作 ID
+    :return: 通过任一授权路径的当前用户
+    """
+    if has_web_permission(
+        bool(getattr(current_user, "is_superuser", False)),
+        getattr(current_user, "permissions", None),
+        "dashboard",
+        feature,
+    ):
+        return current_user
+    if not getattr(current_user, "authorization_id", None) and any(
+        is_web_operation_allowed(current_user, operation_id) for operation_id in operation_ids
+    ):
+        return current_user
+    raise HTTPException(status_code=403, detail="用户权限不足")
+
+
+def get_current_dashboard_statistic_viewer(
+    current_user: Any = Depends(get_current_active_user),
+) -> Any:
+    """
+    返回可查看媒体数量统计的激活用户。
+
+    具备仪表盘媒体概览权限或媒体库浏览操作权限时可访问。
+    """
+    return _ensure_dashboard_feature_or_web_operation(
+        current_user, "dashboard.media", "library.browse"
+    )
+
+
+def get_current_dashboard_downloader_viewer(
+    current_user: Any = Depends(get_current_active_user),
+) -> Any:
+    """
+    返回可查看下载器信息的激活用户。
+
+    具备仪表盘资源概览权限或下载管理操作权限时可访问。
+    """
+    return _ensure_dashboard_feature_or_web_operation(
+        current_user, "dashboard.runtime", "download.manage"
+    )
+
+
+def get_current_dashboard_transfer_viewer(
+    current_user: Any = Depends(get_current_active_user),
+) -> Any:
+    """
+    返回可查看文件整理统计的激活用户。
+
+    具备仪表盘最近整理权限或整理历史操作权限时可访问。
+    """
+    return _ensure_dashboard_feature_or_web_operation(
+        current_user, "dashboard.recentImports", "transfer.history"
+    )
+
+
 def agent_access_allowed(current_user: Any) -> bool:
     """
     判断当前主体是否允许使用 AI 助手。

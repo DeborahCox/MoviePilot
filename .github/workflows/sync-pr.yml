@@ -1,0 +1,194 @@
+name: Sync upstream release PR
+
+on:
+  schedule:
+    - cron: '29 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream release tag to sync (leave empty for latest)'
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: sync-pr-v3
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: jxxghp/MoviePilot
+
+jobs:
+  open-pr:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      release_sha: ${{ steps.release.outputs.sha }}
+      pr: ${{ steps.pr.outputs.pr }}
+      updated: ${{ steps.pr.outputs.updated }}
+      conflicts: ${{ steps.pr.outputs.conflicts }}
+    steps:
+      - name: Checkout fork v3
+        uses: actions/checkout@v4
+        with:
+          ref: v3
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Resolve upstream release commit
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${REQUESTED_TAG}" ]]; then
+            TAG="${REQUESTED_TAG}"
+          else
+            TAG=$(curl -sf -H "Authorization: Bearer ${GH_TOKEN}" "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest" | jq -r '.tag_name')
+          fi
+          [[ "$TAG" =~ ^v3\.[0-9]+\.[0-9]+$ ]] || { echo "Unsupported upstream tag: $TAG" >&2; exit 1; }
+          echo "upstream latest release: ${TAG}"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "refs/tags/${TAG}:refs/tags/upstream-release"
+          release_commit=$(git rev-parse 'refs/tags/upstream-release^{commit}')
+          if [[ "$(git log -1 --format=%s "$release_commit")" == 'build(plugin-market): sync default from MoviePilot-Wiki@'* ]]; then
+            release_commit=$(git rev-parse "$release_commit^1")
+          fi
+          echo "release commit: ${release_commit}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "sha=${release_commit}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or refresh sync PR
+        id: pr
+        env:
+          CI_PUSH_PAT: ${{ secrets.CI_PUSH_PAT }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_SHA: ${{ steps.release.outputs.sha }}
+        run: |
+          set -euo pipefail
+          BRANCH="sync/${TAG}"
+          echo "branch=${BRANCH}" >> "$GITHUB_OUTPUT"
+
+          git fetch -q origin "refs/heads/v3:refs/remotes/origin/v3"
+          if git merge-base --is-ancestor "$RELEASE_SHA" origin/v3; then
+            echo "fork v3 already contains upstream release ${RELEASE_SHA}; no PR needed"
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            echo "pr=" >> "$GITHUB_OUTPUT"
+            echo "conflicts=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          EXISTING_PR=$(gh pr list --repo "$GITHUB_REPOSITORY" --base v3 --head "$BRANCH" --state open --json url --jq '.[0].url // empty')
+          if [[ -n "${EXISTING_PR}" ]]; then
+            echo "Open PR already exists: ${EXISTING_PR}"
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            echo "pr=${EXISTING_PR}" >> "$GITHUB_OUTPUT"
+            echo "conflicts=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 预检冲突：仅用于 PR 说明，不在 CI 内提交冲突标记
+          MT=$(git merge-tree --write-tree --name-only origin/v3 "$RELEASE_SHA" 2>/dev/null || true)
+          CONFLICTS=$(printf '%s\n' "$MT" | awk 'NR>1 && /^[^[:space:]]/ && $0 !~ /^(Auto-merging|CONFLICT|Merge|Added|Removed|Changed|warning:|hint:)/ {print}' | head -50)
+          if [[ -n "${CONFLICTS}" ]]; then
+            echo "Predicted conflicts:"; printf '%s\n' "${CONFLICTS}"
+          else
+            echo "Predicted clean merge"
+          fi
+          echo "conflicts<<EOF" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "${CONFLICTS}" >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+
+          # 分支已存在时，只在它仍是历史锚点（未含人工解决提交）时才更新
+          OLD_TIP=""
+          if git ls-remote --exit-code --heads origin "refs/heads/${BRANCH}" >/dev/null; then
+            git fetch -q origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
+            OLD_TIP=$(git rev-parse "refs/remotes/origin/${BRANCH}")
+            if [[ "${OLD_TIP}" != "${RELEASE_SHA}" ]] && ! git merge-base --is-ancestor "${OLD_TIP}" "${RELEASE_SHA}"; then
+              echo "Branch ${BRANCH} contains manual commits (${OLD_TIP}); refusing to overwrite." >&2
+              echo "updated=false" >> "$GITHUB_OUTPUT"
+              echo "pr=" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+          fi
+
+          # PAT（需 workflow scope）：上游 release 可能触及 .github/workflows/*，
+          # GITHUB_TOKEN 无 workflow scope，push 会被 GitHub 拒绝
+          if [[ -n "${CI_PUSH_PAT:-}" ]]; then
+            auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${CI_PUSH_PAT}" | base64 -w0)"
+            git config --local http.https://github.com/.extraheader "${auth_header}"
+            trap 'git config --unset --local http.https://github.com/.extraheader || true' EXIT
+          else
+            echo 'CI_PUSH_PAT is not set; GITHUB_TOKEN push may fail if release touches .github/workflows/*' >&2
+          fi
+
+          if [[ -n "${OLD_TIP}" ]]; then
+            git push --force-with-lease="refs/heads/${BRANCH}:${OLD_TIP}" origin "${RELEASE_SHA}:refs/heads/${BRANCH}"
+          else
+            git push origin "${RELEASE_SHA}:refs/heads/${BRANCH}"
+          fi
+          git config --unset --local http.https://github.com/.extraheader || true
+          trap - EXIT
+
+          # 优先用 PAT 创建 PR，使 PR 检查工作流能正常触发（GITHUB_TOKEN 创建的 PR 不触发 workflow）
+          if [[ -n "${CI_PUSH_PAT:-}" ]]; then
+            export GH_TOKEN="${CI_PUSH_PAT}"
+          fi
+
+          BODY_FILE="${RUNNER_TEMP}/pr-body.md"
+          {
+            echo "## 上游发布同步：${TAG}"
+            echo
+            echo "- 上游 Release：https://github.com/${UPSTREAM_REPO}/releases/tag/${TAG}"
+            echo "- 合并锚点：\`${RELEASE_SHA}\`（https://github.com/${UPSTREAM_REPO}/commit/${RELEASE_SHA}）"
+            echo "- 分支：\`${BRANCH}\` → \`v3\`"
+            echo
+            if [[ -n "${CONFLICTS}" ]]; then
+              echo "### ⚠️ 预计合并冲突（请逐个按语义并集解决）"
+              echo
+              printf '%s\n' "${CONFLICTS}" | sed 's/^/- /'
+              echo
+              echo "解决提示：保留 fork 自有 ACL/权限/连接测试等叠加层，同时接受上游新逻辑；"
+              echo "可在 GitHub PR 页面直接解冲突，或本地执行 \`git checkout v3 && git merge origin/${BRANCH}\`。"
+            else
+              echo "### ✅ 预检无内容冲突"
+              echo
+              echo "仍建议复核上游是否修复了 fork 自有 bug（语义比对，而非仅看文件路径）。"
+            fi
+            echo
+            echo "### 合并前检查"
+            echo
+            echo "- [ ] 前端 fork \`v3\` 已包含上游前端 tag \`${TAG}\`（否则 build 的 pin gate 会失败）"
+            echo "- [ ] 已核对上游是否修复了自有补丁对应的 bug，必要时收敛自有补丁"
+            echo
+            echo "合并后 \`sync-build.yml\` 将自动构建镜像并发布 \`${TAG}-N\` fork release。"
+          } > "${BODY_FILE}"
+
+          PR_URL=$(gh pr create --repo "$GITHUB_REPOSITORY" --base v3 --head "$BRANCH" \
+            --title "chore(sync): merge upstream ${TAG}" --body-file "${BODY_FILE}")
+          echo "Created PR: ${PR_URL}"
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+          echo "pr=${PR_URL}" >> "$GITHUB_OUTPUT"
+
+          if [[ -n "${CONFLICTS}" ]]; then
+            gh label create "merge-conflict" --repo "$GITHUB_REPOSITORY" \
+              --color d73a4a --description "Upstream sync PR has merge conflicts" 2>/dev/null || true
+            gh pr edit "$PR_URL" --repo "$GITHUB_REPOSITORY" --add-label "merge-conflict"
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "upstream release: ${{ steps.release.outputs.tag }} @ ${{ steps.release.outputs.sha }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "PR created/updated: ${{ steps.pr.outputs.updated }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "PR: ${{ steps.pr.outputs.pr }}" >> "$GITHUB_STEP_SUMMARY"

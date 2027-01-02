@@ -1141,6 +1141,7 @@ class DownloadSubmissionOwner(_DownloadResourceOwner):
                         return_detail: bool = False,
                         custom_words: Optional[str] = None,
                         governance: Optional[SubscriptionDownloadGovernance] = None,
+                        download_category: Optional[str] = None,
                         *,
                         user_specified: bool = False,
                         ) -> Union[Optional[str], Tuple[Optional[str], Optional[str]]]:
@@ -1174,6 +1175,7 @@ class DownloadSubmissionOwner(_DownloadResourceOwner):
                 return_detail=return_detail,
                 custom_words=custom_words,
                 governance=governance,
+                download_category=download_category,
                 user_specified=user_specified,
                 owner_identity=owner_identity,
                 authorization=authorization,
@@ -1195,6 +1197,7 @@ class DownloadSubmissionOwner(_DownloadResourceOwner):
         return_detail: bool = False,
         custom_words: Optional[str] = None,
         governance: Optional[SubscriptionDownloadGovernance] = None,
+        download_category: Optional[str] = None,
         user_specified: bool = False,
         owner_identity: str | None = None,
         authorization: Callable[[], None] | None = None,
@@ -1259,6 +1262,7 @@ class DownloadSubmissionOwner(_DownloadResourceOwner):
             label=label,
             custom_words=custom_words,
             governance=governance,
+            download_category=download_category,
             user_specified=user_specified,
             owner_identity=owner_identity,
             authorization=authorization,
@@ -1476,6 +1480,7 @@ class DownloadSubmissionOwner(_DownloadResourceOwner):
         label: Optional[str],
         custom_words: Optional[str],
         governance: Optional[SubscriptionDownloadGovernance],
+        download_category: Optional[str] = None,
         user_specified: bool = False,
         owner_identity: str | None = None,
         authorization: Callable[[], None] | None = None,
@@ -1500,7 +1505,9 @@ class DownloadSubmissionOwner(_DownloadResourceOwner):
         submission_label = subscription_download_label(context.subscription_download)
         if submission_label:
             logger.info(f"开始下载【{submission_label}】{prepared.torrent.title} ...")
-        category = prepared.media.category
+        custom_category = (download_category or "").strip()
+        # 手动指定的分类只覆盖提交给下载器的值，不改写媒体的目录或元数据分类。
+        category = custom_category or prepared.media.category
         # 音乐尚无目录分类时仍提供稳定的下载器分类，不回写媒体的目录或元数据分类。
         if not category and prepared.media.type == MediaType.MUSIC:
             category = MediaType.MUSIC.value

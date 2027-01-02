@@ -28,6 +28,7 @@ from app.api.response import (
 )
 from app.application.classification.runtime import ClassificationRuntime
 from app.application.configuration import get_api_runtime_config_snapshot
+from app.application.media import async_query_imdb_rating
 from app.application.mediaserver import get_enabled_external_mediaservers
 from app.application.module import get_module_manager
 from app.application.server.lookup import (
@@ -875,6 +876,9 @@ async def detail(
             slug = mediachain.tvdb_slug(mediainfo.tvdb_id)
             if slug:
                 mediainfo.tvdb_slug = slug
-        return mediainfo.to_dict()
+        payload = mediainfo.to_dict()
+        if mediainfo.imdb_id and str(mediainfo.imdb_id).startswith('tt'):
+            payload["imdbRating"] = await async_query_imdb_rating(str(mediainfo.imdb_id))
+        return payload
 
     return _SchemaMediaInfo()

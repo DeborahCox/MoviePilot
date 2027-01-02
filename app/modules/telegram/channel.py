@@ -75,7 +75,7 @@ class TelegramPlatform(ChannelPlatformBase):
             info = client.get_me()
             bot_id = info.get("id")
             return str(bot_id) if info.get("is_bot") is True and type(bot_id) is int and bot_id > 0 else None
-        except TelegramApiError, TelegramNetworkError, TypeError, ValueError:
+        except (TelegramApiError, TelegramNetworkError, TypeError, ValueError):
             return None
         finally:
             client.close()
