@@ -185,16 +185,17 @@ def test_download_log_zip_generation_runs_outside_event_loop_thread(
     (isolated_log_path / "moviepilot.log").write_text("current", encoding="utf-8")
     event_loop_thread = threading.current_thread().name
     write_threads = []
-    original_write = zipfile.ZipFile.writestr
+    original_write = zipfile.ZipFile.open
 
-    def capture_write_thread(self, zinfo_or_arcname, data, compress_type=None, compresslevel=None):
+    def capture_write_thread(self, name, mode="r", **kwargs):
         """
         记录实际 zip 写入线程，并保持原始 ZipFile.write 行为。
         """
-        write_threads.append(threading.current_thread().name)
-        return original_write(self, zinfo_or_arcname, data, compress_type, compresslevel)
+        if mode == "w":
+            write_threads.append(threading.current_thread().name)
+        return original_write(self, name, mode, **kwargs)
 
-    monkeypatch.setattr(zipfile.ZipFile, "writestr", capture_write_thread)
+    monkeypatch.setattr(zipfile.ZipFile, "open", capture_write_thread)
 
     response = asyncio.run(
         system_endpoint.download_logging(
@@ -213,3 +214,82 @@ async def _read_streaming_body(response) -> bytes:
     读取 StreamingResponse 内容，便于断言 zip 文件条目。
     """
     return b"".join([chunk async for chunk in response.body_iterator])
+
+
+def test_archive_read_is_bounded_and_rejects_rotated_identity(tmp_path):
+    """
+    日志授权后追加只读原长度，轮转时不泄露新同名文件。
+    """
+    from app.startup.composition.system import _FileLogAdapter
+
+    adapter = _FileLogAdapter({"LOG_PATH": tmp_path})
+    path = tmp_path / "moviepilot.log"
+    path.write_bytes(b"a" * 70000)
+    entry, = adapter._collect_sync("moviepilot")
+    with path.open("ab") as writer:
+        writer.write(b"later")
+    assert list(map(len, entry.chunks())) == [65536, 4464]
+    path.rename(tmp_path / "old")
+    path.write_bytes(b"new")
+    assert not list(entry.chunks())
+    path.unlink()
+    assert not list(entry.chunks())
+
+
+def test_log_zip_cancellation_closes_partial_archive(monkeypatch):
+    """
+    第二块写入前取消任务，立即停止读取并回收匿名文件。
+    """
+    data = io.BytesIO()
+    monkeypatch.setattr(system_endpoint, "TemporaryFile", lambda: data)
+    seen = []
+
+    def blocks():
+        """
+        记录实际读取的块，避免取消后继续读取日志。
+        """
+        for number in range(4):
+            seen.append(number)
+            yield b"log"
+
+    def check_cancelled():
+        """
+        模拟工作线程观察到调用方取消。
+        """
+        if len(seen) == 2:
+            raise asyncio.CancelledError
+
+    entry = system_endpoint.LogFileData(name="test.log", chunks=blocks)
+    with pytest.raises(asyncio.CancelledError):
+        system_endpoint._build_log_zip_data("test", [entry], check_cancelled)
+    assert data.closed and seen == [0, 1]
+
+
+def test_compressed_rotation_exports_original_text(isolated_log_path, system_runtime, monkeypatch):
+    """
+    新旧轮转混排保持文件名、正文和份数，磁盘写失败时保留明文。
+    """
+    from unittest.mock import Mock
+
+    from app.runtime import log
+
+    path = isolated_log_path / "moviepilot.log"
+    path.with_suffix(".log.1").write_bytes(b"previous")
+    text = "媒体索引完成\n".encode() * 5000
+    path.write_bytes(text)
+    handler = log._ArchiveHandler(path, maxBytes=len(text), backupCount=2, encoding="utf-8")
+    try:
+        handler.doRollover()
+        assert (isolated_log_path / "moviepilot.log.1.gz").stat().st_size < len(text)
+        response = asyncio.run(system_endpoint.download_logging(name="moviepilot", _=SimpleNamespace(), runtime=system_runtime))
+        with zipfile.ZipFile(io.BytesIO(asyncio.run(_read_streaming_body(response)))) as archive:
+            contents = {Path(name).name: archive.read(name) for name in archive.namelist()}
+            assert contents == {"moviepilot.log": b"", "moviepilot.log.1": text, "moviepilot.log.2": b"previous"}
+        handler.stream.write(text.decode())
+        monkeypatch.setattr(log.tempfile, "NamedTemporaryFile", Mock(side_effect=OSError("full")))
+        handler.doRollover()
+        assert (isolated_log_path / "moviepilot.log.1").read_bytes() == text
+        assert (isolated_log_path / "moviepilot.log.2.gz").exists()
+        assert not (isolated_log_path / "moviepilot.log.2").exists()
+    finally:
+        handler.close()

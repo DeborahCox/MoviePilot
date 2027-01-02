@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional, Union, cast
+from typing import Any, BinaryIO, Callable, Optional, Union, cast
 from urllib.parse import urljoin, urlsplit
 
 from app.adapters.network.doh import DohHelper
@@ -380,6 +380,7 @@ class _DownloadHttpAdapter:
         headers: Optional[dict[str, str]],
         proxies: Optional[dict[str, str]],
         timeout: Optional[int],
+        verify: bool = False,
     ) -> RequestUtils:
         """
         按下载链传入的代理、认证与超时参数构造一次请求。
@@ -396,7 +397,7 @@ class _DownloadHttpAdapter:
             "proxies": proxies,
             "timeout": timeout,
         }
-        return RequestUtils(**options)
+        return RequestUtils(verify=verify, **options)
 
     def get(
         self,
@@ -409,11 +410,18 @@ class _DownloadHttpAdapter:
         timeout: Optional[int] = None,
         params: Optional[dict[str, Any]] = None,
         raise_exception: bool = False,
+        allow_redirects: bool = True,
     ) -> Optional[DownloadResponsePort]:
         """
-        发送下载链 GET 请求并原样保留响应三态。
+        发送下载链 GET 请求。禁止跳转的认证请求校验 TLS 并原样交回首次响应。
         """
         try:
+            if not allow_redirects:
+                request = self._request(cookies=cookies, ua=ua, headers=headers, proxies=proxies, timeout=timeout,
+                                        verify=True)
+                return cast(Optional[DownloadResponsePort], request.get_res(
+                    url, params=params, allow_redirects=False, raise_exception=raise_exception,
+                ))
             return self._get_redirects(url, cookies=cookies, ua=ua, headers=headers, proxies=proxies,
                                        timeout=timeout, params=params, raise_exception=raise_exception)
         except ValueError:
@@ -535,6 +543,15 @@ class _ScrapingHttpAdapter:
     把 RequestUtils 收窄为刮削链普通与流式 GET 端口。
     """
 
+    @staticmethod
+    def convert_webp(source: BinaryIO, output: BinaryIO) -> bool:
+        """
+        首次转换图片时才加载增量解码适配器。
+        """
+        from app.adapters.system.artwork import convert_webp
+
+        return convert_webp(source, output)
+
     def get(
         self,
         url: str,
@@ -596,8 +613,16 @@ class _SystemHttpAdapter:
 
 class _SystemEnvironmentAdapter:
     """
-    把 SystemUtils 收窄为系统链容器环境判断端口。
+    为系统链提供容器探测与单次插件快照的复制策略。
     """
+
+    def snapshot_copier(self) -> Callable[[str, str], str]:
+        """
+        创建只在一个插件快照内部复用相同文件的复制函数。
+
+        :return: 单次备份专用的复制函数
+        """
+        return SystemUtils.snapshot_copier()
 
     def is_docker(self) -> bool:
         """

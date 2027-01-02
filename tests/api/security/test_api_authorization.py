@@ -23,11 +23,14 @@ from app.api.deps import (
     get_current_active_superuser_async,
     get_current_active_user,
     get_current_active_user_async,
+    get_current_dashboard_downloader_viewer,
     get_current_dashboard_media_viewer,
     get_current_dashboard_recent_imports_viewer,
     get_current_dashboard_runtime_viewer,
     get_current_dashboard_scheduler_viewer,
+    get_current_dashboard_statistic_viewer,
     get_current_dashboard_system_viewer,
+    get_current_dashboard_transfer_viewer,
     get_current_dashboard_viewer,
 )
 from app.api.endpoints import agent as agent_endpoint
@@ -186,20 +189,87 @@ def test_rule_group_mutation_routes_accept_slashes_in_group_names():
 
 def test_dashboard_endpoints_use_feature_permissions():
     """
-    仪表板低敏接口按 dashboard 功能键放行，高敏接口继续要求管理员。
+    仪表板低敏接口按 dashboard 功能键或对应业务操作权限放行，高敏接口继续要求管理员。
     """
-    assert _dependency_of(dashboard_endpoint.statistic, "_") is get_current_dashboard_media_viewer
+    assert _dependency_of(dashboard_endpoint.statistic, "_") is get_current_dashboard_statistic_viewer
     assert _dependency_of(dashboard_endpoint.storage, "_") is get_current_dashboard_runtime_viewer
-    assert _dependency_of(dashboard_endpoint.downloader, "_") is get_current_dashboard_runtime_viewer
+    assert _dependency_of(dashboard_endpoint.downloader, "_") is get_current_dashboard_downloader_viewer
     assert _dependency_of(dashboard_endpoint.schedule, "_") is get_current_dashboard_scheduler_viewer
     assert _dependency_of(dashboard_endpoint.schedule_progress, "_") is get_current_dashboard_scheduler_viewer
     assert _dependency_of(dashboard_endpoint.recent_imports, "_") is get_current_dashboard_recent_imports_viewer
-    assert _dependency_of(dashboard_endpoint.transfer, "_") is get_current_dashboard_recent_imports_viewer
+    assert _dependency_of(dashboard_endpoint.transfer, "_") is get_current_dashboard_transfer_viewer
     assert _dependency_of(dashboard_endpoint.cpu, "_") is get_current_dashboard_runtime_viewer
     assert _dependency_of(dashboard_endpoint.memory, "_") is get_current_dashboard_runtime_viewer
     assert _dependency_of(dashboard_endpoint.network, "_") is get_current_dashboard_runtime_viewer
     assert _dependency_of(dashboard_endpoint.processes, "_") is get_current_active_superuser
     assert _dependency_of(dashboard_endpoint.system_info, "_") is get_current_dashboard_system_viewer
+
+
+@pytest.mark.parametrize(("endpoint", "category", "feature"), [
+    (dashboard_endpoint.statistic, "library", None),
+    (dashboard_endpoint.transfer, "manage", "manage.history"),
+    (dashboard_endpoint.downloader, "manage", "manage.downloading"),
+])
+def test_dashboard_member_permissions(endpoint, category, feature):
+    """
+    成员统计分别跟随媒体库、整理历史和下载权限，不能跨分类查看。
+    """
+    check = _dependency_of(endpoint, "_")
+    user = SimpleNamespace(is_superuser=False, permissions={"discovery": True})
+    with pytest.raises(HTTPException) as denied:
+        check(user)
+    assert denied.value.status_code == 403
+    user.permissions = {category: True}
+    assert check(user) is user
+    if feature:
+        user.permissions["features"] = {feature: False}
+        with pytest.raises(HTTPException) as revoked:
+            check(user)
+        assert revoked.value.status_code == 403
+
+
+@pytest.mark.parametrize(("endpoint", "feature"), [
+    (dashboard_endpoint.statistic, "dashboard.media"),
+    (dashboard_endpoint.downloader, "dashboard.runtime"),
+    (dashboard_endpoint.transfer, "dashboard.recentImports"),
+])
+def test_dashboard_member_permissions_accept_dashboard_or_operation(endpoint, feature):
+    """
+    具备 dashboard 功能权限或对应业务操作权限之一即可访问成员统计接口。
+    """
+    check = _dependency_of(endpoint, "_")
+
+    dashboard_user = SimpleNamespace(
+        is_superuser=False,
+        permissions={"dashboard": True, "features": {feature: False}},
+    )
+    with pytest.raises(HTTPException) as denied:
+        check(dashboard_user)
+    assert denied.value.status_code == 403
+
+    dashboard_user.permissions["features"][feature] = True
+    assert check(dashboard_user) is dashboard_user
+
+    operation_user = SimpleNamespace(is_superuser=False, permissions={"library": True})
+    if feature == "dashboard.runtime":
+        operation_user.permissions = {"manage": True}
+        assert check(operation_user) is operation_user
+        operation_user.permissions["features"] = {"manage.downloading": False}
+        with pytest.raises(HTTPException) as revoked:
+            check(operation_user)
+        assert revoked.value.status_code == 403
+    elif feature == "dashboard.recentImports":
+        operation_user.permissions = {"manage": True}
+        assert check(operation_user) is operation_user
+        operation_user.permissions["features"] = {"manage.history": False}
+        with pytest.raises(HTTPException) as revoked:
+            check(operation_user)
+        assert revoked.value.status_code == 403
+    else:
+        assert check(operation_user) is operation_user
+
+    admin = SimpleNamespace(is_superuser=True, permissions={})
+    assert check(admin) is admin
 
 
 def test_plugin_dashboard_endpoints_accept_dashboard_viewers():

@@ -9,10 +9,12 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from app.api.dependencies.auth import get_auth_service
 from app.api.endpoints import media as media_endpoint
 from app.application import media as media_application
 from app.domain.context import MediaInfo as CoreMediaInfo
 from app.domain.projection import tmdb as tmdb_projection
+from app.schemas.token import TokenPayload
 from app.schemas.types import MediaSource, MediaType
 
 
@@ -71,8 +73,14 @@ async def _request_detail(monkeypatch: pytest.MonkeyPatch) -> dict:
     monkeypatch.setattr(media_application, "get_runtime_setting", lambda name: None)
 
     app = FastAPI()
-    app.dependency_overrides[media_endpoint.verify_token] = lambda: None
     app.include_router(media_endpoint.router, prefix="/api/v1/media")
+    token = TokenPayload(sub=1, username="reader")
+    app.dependency_overrides[media_endpoint.verify_token] = lambda: token
+    app.dependency_overrides[get_auth_service] = lambda: SimpleNamespace(
+        get_user_by_id=lambda _user_id: SimpleNamespace(
+            id=1, is_active=True, is_superuser=False, permissions={"discovery": True}
+        )
+    )
     async with AsyncClient(
         transport=ASGITransport(app=app),
         base_url="http://testserver",

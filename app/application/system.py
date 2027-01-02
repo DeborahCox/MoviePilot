@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import inspect
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
@@ -50,11 +50,13 @@ class LogFileData:
     日志归档中的稳定文件名与内容。
 
     :param name: 日志归档中使用的相对文件名
-    :param content: 日志文件的完整字节内容
+    :param content: 兼容小型内联文本，常规日志只保留读取回调
+    :param chunks: 只读已授权文件的有界字节块
     """
 
     name: str
-    content: bytes
+    content: bytes = b""
+    chunks: Callable[[], Iterator[bytes]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -476,8 +478,12 @@ class SystemService:
             SystemConfigKey.UserFilterRuleGroups.value,
             SystemConfigKey.CustomFilterRules.value,
         }
-        if key not in rule_definition_keys and isinstance(value, list):
-            value = list(filter(None, value)) or None
+        if isinstance(value, list):
+            if key == SystemConfigKey.MediaServers.value:
+                # 保留显式清空后的空列表，避免与“未配置键”混淆导致旧外部缓存继续参与命中
+                value = list(filter(None, value))
+            elif key not in rule_definition_keys:
+                value = list(filter(None, value)) or None
         try:
             with self._plugin_mutation(key):
                 event_value: JsonData = value

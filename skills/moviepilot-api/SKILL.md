@@ -1,6 +1,6 @@
 ---
 name: moviepilot-api
-version: 90
+version: 94
 description: >-
   Use this skill for MoviePilot product operations such as media search, torrent
   search, downloads, subscriptions, library checks, sites, storage, workflows,
@@ -71,6 +71,37 @@ allowed-api-operations: >-
 `subscription.popular` and `subscription.shares` apply the instance's
 `TMDB_IMAGE_DOMAIN` to TMDB posters and backdrops while preserving image sizes
 and paths. Other providers keep their original URLs. Use the returned image URLs directly.
+
+For artwork preferences, read `ScrapingArtwork` with `config.system.get` first.
+A registered setting can have a null initial value. Use `config.system.update`
+with its `expected_revision` and preserve other preferences. The `sources` object
+accepts `themoviedb` or `fanart` for movie and TV poster, backdrop and logo keys
+and `season_poster`. Omitted keys use module order. A missing candidate falls
+back to other active modules. Read capabilities from `definition.value_schema.properties`.
+For `names`, send only arrays of the allowed stems
+for each key. Nonempty arrays specify every output name in order and override
+`SCRAP_IMAGE_ALIAS`. Use `["source"]` alone where supported for one provider name.
+`video` expands to the video stem and `video-*` adds a suffix. Omitted names
+follow the alias setting. The optional `season_locations` object accepts
+`season_poster`, `season_banner`, `season_thumb`, and `season_backdrop`, each with
+a nonempty array of `season`, `root`, or both. Explicit locations override
+`SCRAP_SEASON_IMAGE_TO_ROOT` for that type. Omitted locations preserve its global
+default. Season names allow fixed stems only, with no `source`. Root names use
+`season01-` or `season-specials-`; root posters always use `poster`, while local
+posters may use `poster`, `folder`, and `cover`. Both locations share selected
+`thumb`/`landscape`, `backdrop`/`fanart`, or `banner` names. Missing-only writes
+check each selected directory and name independently. The optional `preferences` object filters
+existing movie and series candidates with `poster_resolution` (`default` or `high`),
+`backdrop_resolution` (`default`, `1080p` or `4k`) and `textless_backdrop` (boolean,
+default false). A shallow merge replaces each submitted object.
+Built-in season providers supply posters, banners, and thumbnails. Use
+`season_backdrop` when an extension supplies season `backdrop` or `fanart` images.
+Omitted names preserve one source-named root copy; explicit arrays generate
+each selected name in both locations. The UI's default-settings choice deletes
+the corresponding names key.
+Use `ScrapingSwitchs` for write policies. A unified thumbnail policy must compare
+and update both `thumb` and `landscape` keys independently, including when
+their legacy values differ. Reload after a revision conflict.
 
 When `config.system.update` changes `NotificationTemplates`, pass the `revision`
 returned by the read as `expected_revision`. The value remains one mapping of
@@ -466,6 +497,14 @@ The UI resolves missing links through the admin REST endpoint
 `GET /api/v1/plugin/readme/{plugin_id}?repo_url=...`, which returns `url` or null
 without installing the plugin. This endpoint does not add an Agent operation.
 
+The administrator UI uses GET /api/v1/plugin/market/page for paged display.
+It returns items, total, revision, stale, refreshing and first-page options.
+When an expired snapshot exists, it returns the persisted page immediately with
+`refreshing=true` and refreshes in the background; clients may pass `wait=true`
+to wait for the in-flight refresh and silently reload the new revision. Restart
+at page one when the revision changes. Keep using plugin.market for the existing
+MCP operation.
+
 For installed plugins with a bound source, `plugin.market` only lists an update
 when that repository has a newer version. A higher version in another repository
 does not trigger `has_update`. Use `plugin.source.options` to inspect alternative
@@ -554,6 +593,10 @@ The browser endpoints `/media/status` and `/subscribe/calendar` are outside the 
 operation catalog. Do not invent gateway calls for them. Card status uses only local
 library records, visible subscriptions and locally cached mappings. A missing card match
 does not rule out a cross-source match in an explicit subscription lookup.
+
+The browser's optional `blocks` query on `/subscribe/page` and `poster_width` on
+local `/mediaserver/chapter-image` URLs do not add Agent operations or change their
+authorization. Use the declared fields of the selected operation.
 
 Select the operation for the task first, then send only fields declared by that operation. Common verification contracts are:
 

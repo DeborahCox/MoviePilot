@@ -5,7 +5,7 @@
 import json
 import re
 import threading
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -16,6 +16,7 @@ from typing import Any, NamedTuple, Optional, Protocol, Union
 
 from cachetools import TTLCache, cached
 
+from app.application.configuration import get_configured_system_config
 from app.application.service import ServiceBaseHelper
 from app.domain.context import MusicInfo
 from app.domain.title import media_title_initial
@@ -255,6 +256,10 @@ class MediaServerItemRef:
     item_id: str
 
 
+# 顶层列表只需按（分库、整剧、季）汇总有权访问的分集编号，播放视图仍读取完整详情。
+type LocalPageEpisodes = dict[tuple[str, str, str], list[str]]
+
+
 @dataclass(frozen=True, slots=True)
 class LocalPageQuery:
     """
@@ -268,11 +273,13 @@ class LocalPageQuery:
     :param descending: 是否倒序
     :param offset: 起始位置
     :param limit: 单次请求的最大条目数
-    :param receive: 本次请求接收已验证的电影页原始卡片，旧库或父项页沿用分块恢复
+    :param receive: 本次请求接收同代的电影页卡片，支持季集还原的调用方也可接收混合页
     :param merged: 允许按当前分库顺序合并同编号作品
     :param member_library: 合并时要求作品属于选中的分库，展示字段仍按全部已授权来源归并
     :param receive_names: 请求每个首字母的首个名称及原始位置，缺少同代索引时回退
     :param include_music: 名称索引是否显示音乐作品，隐藏时仍保留原分页位置
+    :param include_series: 接收当页整剧和关联季集，未启用时非电影页仍走分块恢复
+    :param receive_episodes: 仅返回作品卡片时分开接收同代分集编号，省去单集详情和路径
     """
 
     revisions: dict[str, str]
@@ -288,6 +295,8 @@ class LocalPageQuery:
     member_library: Optional[str] = None
     receive_names: Optional[Callable[[list[MediaServerBrowseName]], None]] = None
     include_music: bool = False
+    include_series: bool = False
+    receive_episodes: Optional[Callable[[LocalPageEpisodes], None]] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -559,6 +568,7 @@ class AsyncMediaServerQueryRepository(Protocol):
         media_source: Optional[MediaSource] = None,
         media_id: Optional[str] = None,
         season: Optional[int] = None,
+        servers: Optional[Collection[str]] = None,
     ) -> Optional[tuple[str, str]]:
         """
         按与 async_get_item_id 相同的匹配规则，返回命中记录的服务器名称与条目标识。
@@ -569,6 +579,7 @@ class AsyncMediaServerQueryRepository(Protocol):
         :param media_source: 统一媒体身份的数据来源，需与 media_id 配合使用
         :param media_id: 对应来源的原生媒体标识，缺少完整身份时按标题查询
         :param season: 要求本地缓存包含的季号，None 表示不限定季
+        :param servers: 允许命中的外部媒体服务器名称集合；None 表示不额外限定服务器集合
         :return: 同一条记录的（服务器配置名称, 条目标识），服务器名称缺失时为空字符串；
             不存在、来源匹配歧义或所需季不存在时为 None
         """
@@ -629,6 +640,7 @@ class MediaServerQueryService:
             media_source: Optional[MediaSource] = None,
             media_id: Optional[str] = None,
             season: Optional[int] = None,
+            servers: Optional[Collection[str]] = None,
     ) -> Optional[MediaServerItemRef]:
         """
         返回匹配条目及其所属服务器，匹配规则与 find_item_id 不限定服务器时相同。
@@ -639,19 +651,27 @@ class MediaServerQueryService:
         :param media_source: 统一媒体身份的数据来源，需与 media_id 配合使用
         :param media_id: 对应来源的原生媒体标识，缺少完整身份时按标题查询
         :param season: 要求本地缓存包含的季号，None 表示不限定季
+        :param servers: 允许命中的外部媒体服务器名称集合；传入空集合时直接未命中
         :return: 取自同一条缓存记录的服务器名称与条目标识；未命中时为 None
         """
-        cache_key = (title, str(year) if year is not None else None, mtype, media_source, media_id, season)
+        servers_key = tuple(sorted(servers)) if servers is not None else None
+        cache_key = (title, str(year) if year is not None else None, mtype, media_source, media_id, season, servers_key)
         if cache_key in self._item_cache:
             return self._item_cache[cache_key]
-        found = await self._repository.async_get_item_ref(
-            title=title,
-            year=year,
-            mtype=mtype,
-            media_source=media_source,
-            media_id=media_id,
-            season=season,
-        )
+        if servers is not None and not servers:
+            self._item_cache[cache_key] = None
+            return None
+        query_kwargs: dict[str, Any] = {
+            "title": title,
+            "year": year,
+            "mtype": mtype,
+            "media_source": media_source,
+            "media_id": media_id,
+            "season": season,
+        }
+        if servers is not None:
+            query_kwargs["servers"] = servers
+        found = await self._repository.async_get_item_ref(**query_kwargs)
         if found is None:
             self._item_cache[cache_key] = None
             return None
@@ -682,15 +702,21 @@ class MediaServerIdentityHelper:
         provider_ids: Optional[Mapping[str, Any]],
     ) -> tuple[Optional[MediaSource], Optional[str]]:
         """
-        按固定优先级从外部 ProviderIds 选择一个规范媒体身份。
+        按来源和别名的优先级选择首个有效身份，跳过媒体服务器用作占位符的零值和空值。
+
+        :param provider_ids: 媒体服务器返回的来源标识映射
+        :return: 规范来源与原生 ID，没有有效标识时两者均为 None
         """
         if not isinstance(provider_ids, Mapping):
             return None, None
         for media_source, keys in cls._provider_keys:
             for key in keys:
                 value = provider_ids.get(key)
-                if value is not None and str(value).strip():
-                    return media_source, str(value).strip()
+                if value is None:
+                    continue
+                source, media_id = resolve_media_identity(media_source=media_source, media_id=value)
+                if media_id is not None:
+                    return source, media_id
         return None, None
 
     @staticmethod
@@ -1162,3 +1188,49 @@ def get_mediaserver_configs(
     return list(
         MediaServerHelper().get_configs(include_disabled=include_disabled).values()
     )
+
+
+def get_enabled_external_mediaservers() -> Optional[frozenset[str]]:
+    """
+    返回当前已启用的外部媒体服务器名称集合，用于过滤已禁用或已移除服务器的缓存行。
+
+    仅当宿主已显式配置 ``MediaServers``（含全部禁用或清空后的空列表）时返回集合约束；
+    未装配服务配置且未写入该键的隔离单元测试返回 ``None``，保持存量查询兼容。
+
+    :return: 已启用外部服务器名称集合；未配置外部服务器列表时返回 None
+    """
+    try:
+        configured = get_mediaserver_configs(include_disabled=True)
+    except RuntimeError:
+        configured = []
+    if configured:
+        return frozenset(
+            conf.name
+            for conf in configured
+            if conf.enabled and conf.name and conf.name != LOCAL_MEDIA_SERVER
+        )
+    try:
+        config = get_configured_system_config()
+        raw = config.get(SystemConfigKey.MediaServers)
+    except RuntimeError:
+        return None
+    if isinstance(raw, list):
+        return frozenset(
+            str(item["name"])
+            for item in raw
+            if isinstance(item, dict)
+            and item.get("enabled")
+            and item.get("name")
+            and str(item["name"]) != LOCAL_MEDIA_SERVER
+        )
+    if raw is None:
+        all_getter = getattr(config, "all", None)
+        if callable(all_getter):
+            try:
+                all_values = all_getter()
+            except RuntimeError:
+                all_values = None
+            if isinstance(all_values, dict) and SystemConfigKey.MediaServers.value in all_values:
+                # 历史版本将清空后的 MediaServers 落盘为 None；键已存在即代表所有外部服务器已清空
+                return frozenset()
+    return None

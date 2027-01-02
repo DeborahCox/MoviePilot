@@ -6,14 +6,32 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any, Optional, cast
+from typing import Any, Optional
 
 import pytest
-from fastapi import Response
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-from app.api.endpoints.subscribe import read_subscribe_page, read_subscribes
+from app.api.endpoints.subexecution import _accessible_subscription_ids
+from app.api.endpoints.subscribe import read_subscribe_page, router
 from app.api.response import COLLECTION_TOTAL_HEADER
-from app.application.subscription.query import SubscriptionQueryService
+from app.application.subscription.contract import SubscriptionPageWindow
+from app.application.subscription.query import (
+    SubscriptionQueryService,
+    _compute_subscribe_effective_progress,
+    _compute_subscribe_status,
+    _compute_type_counts,
+    _matches_subscribe_status,
+    _parse_subscribe_timestamp,
+    _sort_subscribe_views,
+    normalize_subscribe_media_type,
+    normalize_subscribe_sort_by,
+    normalize_subscribe_sort_order,
+    normalize_subscribe_status,
+)
+from app.db.adapters.subscription import SessionSubscriptionRepository, TransactionalSubscriptionRepository
+from app.db.models.subscribe import Subscribe
+from app.db.session import SessionFactory, async_session_scope
 from app.schemas.subscribe import Subscribe as SubscribeSchema
 
 
@@ -112,6 +130,12 @@ class _StubSubscriptionRepo:
         :param records: 订阅记录列表
         """
         self._records = list(records)
+
+    async def async_sorted_page(self, window: SubscriptionPageWindow) -> None:
+        """
+        内存桩只提供原始数据，覆盖非标准日期等需要应用层排序的兼容路径。
+        """
+        return None
 
     async def async_list(
         self,
@@ -328,6 +352,16 @@ async def test_read_subscribe_page_filters_searches_sorts_and_paginates() -> Non
     assert page1.type_counts.movie == 1
     assert page1.type_counts.tv == 3
     assert page1.type_counts.music == 1
+    assert "block_versions" not in page1.model_dump()
+    options = dict(query=query, status_service=status_service, current_user=admin,
+                   page=1, count=2, mtype="电视剧", sort_by="lack_episode")
+    initial = await read_subscribe_page(**options, blocks="v1")
+    assert initial.items == page1.items and len(initial.block_versions) == 1
+    previous = "v1." + initial.block_versions[0]
+    unchanged = await read_subscribe_page(**options, blocks=previous)
+    assert unchanged.items == [] and unchanged.total == 3 and unchanged.has_more
+    moved = await read_subscribe_page(**{**options, "page": 2}, blocks=previous)
+    assert moved.items and moved.block_versions != initial.block_versions
 
     page2 = await read_subscribe_page(
         query=query,
@@ -493,31 +527,195 @@ async def test_read_subscribe_page_supports_custom_order_and_progress_sort(
     assert [item.id for item in name_page.items] == [11, 10, 12]
 
 
-@pytest.mark.asyncio
-async def test_read_subscribes_supports_server_query_and_total_header() -> None:
+def test_legacy_subscription_list_ignores_page_only_filters() -> None:
     """
-    原有 ``GET /subscribe/`` 传入服务端搜索/排序参数时应返回匹配页并在响应头写入精确总数。
+    旧客户端多传筛选参数时，列表顺序、分页和归属计数仍按原契约返回。
     """
-    records = [
-        _StubSubscribeRecord(id=1, name="星际穿越", type="电影", username="alice", date="2026-01-01 00:00:00"),
-        _StubSubscribeRecord(id=2, name="星际迷航", type="电影", username="alice", date="2026-01-03 00:00:00"),
-        _StubSubscribeRecord(id=3, name="星际牛仔", type="电视剧", username="bob", date="2026-01-05 00:00:00"),
-    ]
-    query = _make_query(records)
-    alice = _make_user("alice", is_superuser=False)
-    response = Response()
+    query = _make_query([
+        _StubSubscribeRecord(id=1, name="甲", type="电影", owner_identity="one"),
+        _StubSubscribeRecord(id=2, name="乙", type="电视剧", owner_identity="one"),
+        _StubSubscribeRecord(id=3, name="丙", type="电影", owner_identity="two"),
+    ])
+    app = FastAPI()
+    app.include_router(router, prefix="/subscribe")
+    route = next(item for item in router.routes if item.path == "/" and "GET" in item.methods)
+    overrides = {
+        "query": lambda: query,
+        "status_service": lambda: SimpleNamespace(),
+        "current_user": lambda: _make_user("renamed", is_superuser=False, identity="one"),
+    }
+    for dependency in route.dependant.dependencies:
+        app.dependency_overrides[dependency.call] = overrides[dependency.name]
+    params = {"type": "movie", "status": "R", "keyword": "丙", "sort_by": "date", "sort_order": "desc"}
+    with TestClient(app) as client:
+        full = client.get("/subscribe/", params=params)
+        assert full.status_code == 200
+        assert [item["id"] for item in full.json()["data"]] == [1, 2]
+        second = client.get("/subscribe/", params={**params, "page": 2, "count": 1})
+        assert second.headers[COLLECTION_TOTAL_HEADER] == "2"
+        assert second.headers["X-Result-Count"] == "1"
+        assert [item["id"] for item in second.json()["data"]] == [2]
+    parameters = app.openapi()["paths"]["/subscribe/"]["get"]["parameters"]
+    assert {item["name"] for item in parameters if item["in"] == "query"}.isdisjoint(params)
 
-    items = await read_subscribes(
-        response=response,
-        query=query,
-        status_service=cast(Any, SimpleNamespace()),
-        current_user=alice,
-        page=1,
-        count=1,
-        mtype="电影",
-        keyword="星际",
-        sort_by="date",
+
+@pytest.mark.asyncio
+async def test_subscription_database_page_respects_owner_and_sort(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    常用排序仅加载当前页，状态计数限定账号，跨类型计数不受筛选影响。
+    """
+    owner = "page-owner"
+    for index, (kind, state) in enumerate((("电影", "R"), ("电视剧", "S"), ("电影", "P"), ("电影", "R"))):
+        db.add(Subscribe(
+            name=f"订阅{index}", type=kind, username="previous", owner_identity=owner, state=state,
+            media_source="themoviedb", media_id=str(index + 1), date="2026-01-01 00:00:00", lack_episode=index, best_version=int(index == 2),
+            last_update="2026-01-02 00:00:00" if index == 0 else None,
+        ))
+    db.add(Subscribe(name="其他账号", type="电影", username="renamed", owner_identity="someone-else"))
+    async with async_session_scope() as session:
+        repository = SessionSubscriptionRepository(session)
+        query = SubscriptionQueryService(repository, async_repository=repository)
+
+        async def reject_full_read(*args: Any, **kwargs: Any) -> None:
+            """
+            常规分页不得回退到全表快照。
+            """
+            pytest.fail("unexpected full subscription read")
+
+        monkeypatch.setattr(repository, "async_list_by_username", reject_full_read)
+        member = SimpleNamespace(name="renamed", is_superuser=False, notification_identity=owner)
+        owned = await _accessible_subscription_ids(query, member)
+        assert len(owned) == 4 and owned == await query.owned_ids("previous")
+        assert not owned.intersection(await query.owned_ids("renamed"))
+        assert await query.owned_ids("previous", owner_identity="unknown") == set()
+        assert await _accessible_subscription_ids(query, SimpleNamespace(is_superuser=True)) is None
+        for status, sort, direction, expected in (
+            (None, "date", "desc", [3, 2, 0]), ("active", "date", "asc", [0, 2, 3]),
+            ("pending", "date", "desc", [2]), ("paused", "date", "desc", []),
+            ("best_version", "date", "desc", [2]), (None, "last_update", "desc", [0, 3, 2]),
+            (None, "lack_episode", "asc", [0, 2, 3]),
+        ):
+            for page in range(1, len(expected) + 2):
+                rows, total, counts = await query.query_public_page(
+                    "renamed", owner_identity=owner, mtype="movie", page=page, count=1,
+                    sort_by=sort, sort_order=direction, status=status, include_type_counts=True,
+                )
+                assert total == len(expected)
+                assert [item.name for item in rows] == [f"订阅{i}" for i in expected[page - 1:page]]
+                assert (counts.all, counts.movie, counts.tv, counts.music) == (4, 3, 1, 0)
+
+    repository_tx = TransactionalSubscriptionRepository(SessionFactory, async_session_scope)
+    service = SubscriptionQueryService(repository_tx, async_repository=repository_tx)
+    assert await service.owned_ids("renamed", owner_identity=owner) == owned
+    rows, total, _ = await service.query_public_page("previous", sort_by="date", page=1, count=1)
+    assert total == 4 and rows[0].name == "订阅3"
+    db.add(Subscribe(name="旧格式", type="电影", username="previous", date="2026-01-01T04:00:00+08:00"))
+    rows, total, _ = await service.query_public_page("previous", sort_by="date", page=1, count=1)
+    assert total == 5 and rows[0].name == "订阅3"
+
+
+def test_subscribe_query_helpers_and_sorting_branches() -> None:
+    """
+    覆盖订阅类型/状态/时间解析、进度状态推导与全排序方向分支，确保服务端查询口径完整稳定。
+    """
+    assert normalize_subscribe_media_type(None) is None
+    assert normalize_subscribe_media_type("all") is None
+    assert normalize_subscribe_media_type("movie") == "电影"
+    assert normalize_subscribe_media_type("电视剧") == "电视剧"
+    assert normalize_subscribe_media_type("纪录片") == "纪录片"
+
+    assert normalize_subscribe_status("ALL") is None
+    assert normalize_subscribe_status("enabled") == "active"
+    assert normalize_subscribe_status("paused") == "paused"
+
+    assert normalize_subscribe_sort_by("") is None
+    assert normalize_subscribe_sort_by("unknown_field") == "date"
+    assert normalize_subscribe_sort_order("asc", "date") == "asc"
+    assert normalize_subscribe_sort_order("desc", "name") == "desc"
+    assert normalize_subscribe_sort_order(None, "custom") == "asc"
+    assert normalize_subscribe_sort_order(None, "date") == "desc"
+
+    assert _parse_subscribe_timestamp(None) == 0.0
+    assert _parse_subscribe_timestamp("invalid-date") == 0.0
+    ts_z = _parse_subscribe_timestamp("2026-05-01T12:00:00Z")
+    ts_offset = _parse_subscribe_timestamp("2026-05-01T20:00:00+08:00")
+    assert ts_z == ts_offset and ts_z > 0.0
+    assert _parse_subscribe_timestamp("2026/05/01 12:30") > 0.0
+    assert _parse_subscribe_timestamp("2026-05-01") > 0.0
+
+    music_album_done = SubscribeSchema(
+        id=1, name="AlbumDone", type="音乐", music_type="album", total_tracks=10, completed_tracks=10, state="R"
     )
-    assert isinstance(items[0], SubscribeSchema)
-    assert [item.id for item in items] == [2]
-    assert response.headers[COLLECTION_TOTAL_HEADER] == "2"
+    music_album_partial = SubscribeSchema(
+        id=2, name="AlbumPart", type="音乐", music_type="album", total_tracks=10, completed_tracks=4, state="R"
+    )
+    music_album_empty = SubscribeSchema(
+        id=3, name="AlbumEmpty", type="音乐", music_type="album", total_tracks=0, completed_tracks=0, state="R"
+    )
+    music_album_zero = SubscribeSchema(
+        id=4, name="AlbumZero", type="音乐", music_type="album", total_tracks=8, completed_tracks=0, state="R"
+    )
+    music_artist = SubscribeSchema(id=5, name="Artist", type="音乐", music_type="artist", state="R")
+    tv_best = SubscribeSchema(
+        id=6,
+        name="TvBest",
+        type="电视剧",
+        total_episode=12,
+        start_episode=3,
+        lack_episode=4,
+        best_version=1,
+        completed_episode=7,
+        state="R",
+        date="2026-03-01 00:00:00",
+        last_update="2026-04-02 00:00:00",
+    )
+    tv_done = SubscribeSchema(
+        id=7,
+        name="TvDone",
+        type="电视剧",
+        total_episode=10,
+        lack_episode=0,
+        completed_episode=10,
+        state="R",
+        date="2026-03-02 00:00:00",
+        last_update="2026-04-01 00:00:00",
+    )
+    tv_zero = SubscribeSchema(id=8, name="TvZero", type="电视剧", total_episode=0, state="R")
+    pending_sub = SubscribeSchema(id=9, name="Pending", type="电影", state="P")
+    paused_sub = SubscribeSchema(id=10, name="Paused", type="电影", state="S")
+    unknown_type_sub = SubscribeSchema(id=11, name="Other", type="纪录片", state="R")
+
+    assert _compute_subscribe_effective_progress(music_album_partial) == (4, 10)
+    assert _compute_subscribe_effective_progress(music_album_empty) == (0, 0)
+    assert _compute_subscribe_effective_progress(tv_best) == (5, 10)
+    assert _compute_subscribe_effective_progress(tv_zero) == (0, 0)
+    assert _compute_subscribe_effective_progress(pending_sub) == (0, 0)
+
+    assert _compute_subscribe_status(pending_sub) == "pending"
+    assert _compute_subscribe_status(paused_sub) == "paused"
+    assert _compute_subscribe_status(music_artist) == "all"
+    assert _compute_subscribe_status(music_album_empty) == "all"
+    assert _compute_subscribe_status(music_album_done) == "completed"
+    assert _compute_subscribe_status(music_album_partial) == "subscribing"
+    assert _compute_subscribe_status(music_album_zero) == "not_started"
+    assert _compute_subscribe_status(tv_done) == "completed"
+    assert _compute_subscribe_status(tv_zero) == "not_started"
+
+    assert _matches_subscribe_status(pending_sub, "pending") is True
+    assert _matches_subscribe_status(paused_sub, "paused") is True
+    assert _matches_subscribe_status(tv_best, "best_version") is True
+    assert _matches_subscribe_status(tv_done, "completed") is True
+
+    sortable = [tv_best, tv_done]
+    assert [s.id for s in _sort_subscribe_views(sortable, sort_by="last_update", sort_order="asc")] == [7, 6]
+    assert [s.id for s in _sort_subscribe_views(sortable, sort_by="last_update", sort_order="desc")] == [6, 7]
+    assert [s.id for s in _sort_subscribe_views(sortable, sort_by="lack_episode", sort_order="asc")] == [7, 6]
+    assert [s.id for s in _sort_subscribe_views(sortable, sort_by="lack_episode", sort_order="desc")] == [6, 7]
+    assert [s.id for s in _sort_subscribe_views(sortable, sort_by="progress", sort_order="asc")] == [6, 7]
+    assert [s.id for s in _sort_subscribe_views(sortable, sort_by="progress", sort_order="desc")] == [7, 6]
+    assert [s.id for s in _sort_subscribe_views(sortable, sort_by="date", sort_order="asc")] == [6, 7]
+    assert [s.id for s in _sort_subscribe_views(sortable, sort_by="date", sort_order="desc")] == [7, 6]
+    assert [s.id for s in _sort_subscribe_views(sortable, sort_by="name", sort_order="desc")] == [7, 6]
+
+    counts = _compute_type_counts([music_artist, tv_done, paused_sub, unknown_type_sub])
+    assert (counts.all, counts.movie, counts.tv, counts.music) == (4, 1, 1, 1)

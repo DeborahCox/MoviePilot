@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import errno
 import hashlib
-import io
 import os
 import shutil
 import stat
@@ -756,6 +755,7 @@ class PluginPackageManager:
         shutil.copytree(
             checkpoint.plugin_dir,
             staging,
+            copy_function=SystemUtils.snapshot_copier(),
             ignore=shutil.ignore_patterns(*cls._COPY_IGNORE),
         )
 
@@ -1692,6 +1692,8 @@ class PluginPackageManager:
         :param dest_root: 文件落盘的根目录，未指定时直接写入插件运行目录
         :return: (是否成功, 错误信息)
         """
+        from app.adapters.system import archive
+
         if not file_list:
             return False, "文件列表为空"
 
@@ -1730,9 +1732,7 @@ class PluginPackageManager:
                         return False, f"下载文件 {item.get('path')} 失败：{res.status_code}"
 
                     # GitHub 文件列表同时承载 Python 源码和 wheel 等二进制制品，统一按原始字节写入
-                    file_path.parent.mkdir(parents=True, exist_ok=True)
-                    with open(file_path, "wb") as f:
-                        f.write(res.content)
+                    archive.save(res, file_path)
                     logger.debug(f"文件 {item.get('path')} 下载成功，保存路径：{file_path}")
                 else:
                     # 如果是子目录，则将子目录内容加入栈中继续处理
@@ -1855,6 +1855,7 @@ class PluginPackageManager:
             shutil.copytree(
                 plugin_dir,
                 staging_dir,
+                copy_function=SystemUtils.snapshot_copier(),
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store")
             )
             if backup_dir.exists():
@@ -2313,8 +2314,16 @@ class PluginPackageManager:
         if res is None or res.status_code != 200:
             return False, f"下载资产失败：{res.status_code if res else '连接失败'}"
 
+        return self._extract_release(res, pid, dest_root)
+
+    def _extract_release(self, res: Any, pid: str, dest_root: Optional[Path]) -> tuple[bool, str]:
+        """
+        同异步安装共用校验、目标根解析及分块写入流程。
+        """
+        from app.adapters.system import archive
+
         try:
-            with zipfile.ZipFile(io.BytesIO(res.content)) as zf:
+            with archive.open_archive(res) as zf:
                 infos = zf.infolist()
                 if not infos:
                     return False, "压缩包内容为空"
@@ -2328,9 +2337,7 @@ class PluginPackageManager:
                     if is_dir:
                         dest_path.mkdir(parents=True, exist_ok=True)
                         continue
-                    dest_path.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(info, 'r') as src, open(dest_path, 'wb') as dst:
-                        dst.write(src.read())
+                    archive.extract(zf, info, dest_path)
                     wrote_any = True
                 if not wrote_any:
                     return False, "压缩包中无可写入文件"
@@ -2388,6 +2395,8 @@ class PluginPackageManager:
         :param dest_root: 文件落盘的根目录，未指定时直接写入插件运行目录
         :return: (是否成功, 错误信息)
         """
+        from app.adapters.system import archive
+
         if not file_list:
             return False, "文件列表为空"
 
@@ -2426,10 +2435,8 @@ class PluginPackageManager:
                         return False, f"下载文件 {item.get('path')} 失败：{res.status_code}"
 
                     # GitHub 文件列表同时承载 Python 源码和 wheel 等二进制制品，统一按原始字节写入
-                    file_path = AsyncPath(resolved_path)
-                    await file_path.parent.mkdir(parents=True, exist_ok=True)
-                    async with aiofiles.open(file_path, "wb") as f:
-                        await f.write(res.content)
+                    file_path = resolved_path
+                    await _await_thread_operation(archive.save, res, file_path)
                     logger.debug(f"文件 {item.get('path')} 下载成功，保存路径：{file_path}")
                 else:
                     # 如果是子目录，则将子目录内容加入栈中继续处理
@@ -2509,6 +2516,8 @@ class PluginPackageManager:
         :param src: 源目录
         :param dst: 目标目录
         """
+        from app.adapters.system import archive
+
         if not await src.exists():
             return
 
@@ -2519,10 +2528,9 @@ class PluginPackageManager:
             if await item.is_dir():
                 await self._async_copytree(item, dst_item)
             else:
-                async with aiofiles.open(item, 'rb') as src_file:
-                    content = await src_file.read()
-                async with aiofiles.open(dst_item, 'wb') as dst_file:
-                    await dst_file.write(content)
+                async with aiofiles.open(item, 'rb') as src_file, aiofiles.open(dst_item, 'wb') as dst_file:
+                    while chunk := await src_file.read(archive.CHUNK):
+                        await dst_file.write(chunk)
 
     async def __async_install_dependencies_if_required(
         self,
@@ -2928,45 +2936,7 @@ class PluginPackageManager:
         if res is None or res.status_code != 200:
             return False, f"下载资产失败：{res.status_code if res else '连接失败'}"
 
-        try:
-            with zipfile.ZipFile(io.BytesIO(res.content)) as zf:
-                infos = zf.infolist()
-                if not infos:
-                    return False, "压缩包内容为空"
-                dest_base = (
-                    dest_root if dest_root is not None
-                    else self._plugins_root() / pid.lower()
-                )
-                targets = self.__iter_release_zip_targets(zf, dest_base)
-                wrote_any = False
-                for info, dest_path, is_dir in targets:
-                    async_dest_path = AsyncPath(dest_path)
-                    if is_dir:
-                        await async_dest_path.mkdir(parents=True, exist_ok=True)
-                        continue
-                    await async_dest_path.parent.mkdir(parents=True, exist_ok=True)
-                    data = await asyncio.to_thread(
-                        self.__read_release_zip_member,
-                        zf,
-                        info,
-                    )
-                    async with aiofiles.open(dest_path, 'wb') as dst:
-                        await dst.write(data)
-                    wrote_any = True
-                if not wrote_any:
-                    return False, "压缩包中无可写入文件"
-            return True, ""
-        except Exception as e:
-            logger.error(f"解压 Release 压缩包失败：{e}")
-            return False, f"解压 Release 压缩包失败：{e}"
-
-    @staticmethod
-    def __read_release_zip_member(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
-        """
-        在线程池读取并解压单个 Release 文件，避免阻塞事件循环。
-        """
-        with zf.open(info, "r") as source:
-            return source.read()
+        return await _await_thread_operation(self._extract_release, res, pid, dest_root)
 
     def sync_local(self, plugin_id: str, source_dir: Path) -> bool:
         """

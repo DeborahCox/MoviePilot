@@ -12,11 +12,13 @@ from app.adapters.web.security.access import verify_apitoken
 from app.api.context import get_api_runtime_config, resolve_api_runtime_config
 from app.api.dependencies.auth import (
     get_current_active_superuser,
-    get_current_dashboard_media_viewer,
+    get_current_dashboard_downloader_viewer,
     get_current_dashboard_recent_imports_viewer,
     get_current_dashboard_runtime_viewer,
     get_current_dashboard_scheduler_viewer,
+    get_current_dashboard_statistic_viewer,
     get_current_dashboard_system_viewer,
+    get_current_dashboard_transfer_viewer,
 )
 from app.api.dependencies.dashboard import sample_downloader
 from app.api.dependencies.history import get_dashboard_query_service, get_history_query_service
@@ -73,17 +75,18 @@ def _build_downloader(
 def statistic(
     name: Optional[str] = None,
     service: DashboardQueryService = Depends(get_dashboard_query_service),
-    _: Any = Depends(get_current_dashboard_media_viewer),
+    _: Any = Depends(get_current_dashboard_statistic_viewer),
 ) -> Any:
     """
     绑定当前请求的成员视图，使内置目录与外部媒体服务共同参与统计。
 
     :param name: 指定的媒体服务名，省略时汇总所有来源
     :param service: 仪表板统计服务
-    :param _: 已通过管理权限检查的主体
+    :param _: 已通过媒体库或仪表盘权限检查的主体
     :return: 可见媒体数量及本月整理量
     """
-    with media_library_scope(member=member_token(_) if getattr(_, "id", None) else None):
+    member = member_token(_) if getattr(_, "id", None) else None
+    with media_library_scope(member=member):
         return service.statistic(name)
 
 
@@ -143,7 +146,7 @@ def system_info(_: Any = Depends(get_current_dashboard_system_viewer)) -> Any:
 def downloader(
     name: Optional[str] = None,
     runtime_config: ApiRuntimeConfig = Depends(get_api_runtime_config),
-    _: Any = Depends(get_current_dashboard_runtime_viewer),
+    _: Any = Depends(get_current_dashboard_downloader_viewer),
 ) -> Any:
     """
     查询下载器信息
@@ -272,7 +275,7 @@ async def recent_imports(
 async def transfer(
     days: Optional[int] = 7,
     service: DashboardQueryService = Depends(get_dashboard_query_service),
-    _: Any = Depends(get_current_dashboard_recent_imports_viewer),
+    _: Any = Depends(get_current_dashboard_transfer_viewer),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:

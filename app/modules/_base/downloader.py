@@ -321,9 +321,12 @@ class _DownloaderModuleBase(_ModuleBase, _DownloaderBase[DownloaderServiceT]):
         """
         把下载器文件列表中的文件名换算为相对任务内容路径（映射后即整理根目录）的路径。
 
-        三个下载器的文件名都相对保存目录：qBittorrent、Transmission 的多文件任务带顶层目录名；rTorrent 多文件任务的
+        三个下载器的文件名都相对保存目录：qBittorrent、Transmission 的多文件任务通常带顶层目录名；rTorrent 多文件任务的
         保存目录（``d.directory``）本身就是任务目录，文件名不带顶层目录。按"保存目录 + 文件名"拼出完整路径再求相对
         内容路径，各自的命名差异都能对上，整理链据此逐级精确比较，不靠文件名后缀猜测。
+        平铺种子的文件在种子根目录，qBittorrent 会按种子名自动建任务目录，但文件列表里的 ``name`` 可能仍相对种子根、
+        不带该目录，甚至带前导斜杠。这时按保存目录拼接会落到任务目录外面；若内容路径直接位于保存目录之下，再按内容路径拼接。
+        内容路径更深（例如没能移出保存目录下的临时目录）时，无法确定文件名相对哪一层，不猜测。
         必须用下载器返回的原始路径计算：路径映射可以分别作用于保存目录和内容路径（例如只把季包目录映射到远程存储），
         映射后的两者不一定还有共同前缀；相对路径与映射无关，整理链把它接到映射后的整理根目录上即可。
 
@@ -338,13 +341,14 @@ class _DownloaderModuleBase(_ModuleBase, _DownloaderBase[DownloaderServiceT]):
             return None
         root = PurePosixPath(str(content_path).replace("\\", "/"))
         base = PurePosixPath(str(save_path).replace("\\", "/"))
-        relative: List[str] = []
-        for name in names:
+        files = [str(name).replace("\\", "/").lstrip("/") for name in names]
+        # 同一任务的文件名只按一种方式解释，不逐个混用。
+        for anchor in (base, root) if root.parent == base else (base,):
             try:
-                relative.append((base / str(name).replace("\\", "/").lstrip("/")).relative_to(root).as_posix())
+                return [(anchor / file).relative_to(root).as_posix() for file in files]
             except ValueError:
-                return None
-        return relative
+                continue
+        return None
 
     def confirm_pending_download(
             self,
@@ -687,6 +691,41 @@ class _DownloaderModuleBase(_ModuleBase, _DownloaderBase[DownloaderServiceT]):
         except Exception as e:
             logger.error(f"获取种子名称失败：{e}")
             return None, None
+
+    @staticmethod
+    def _transfer_tasks(server: Any, tags: str | None,
+                        project: Callable[[Any], list[DownloaderTorrent]]) -> list[DownloaderTorrent]:
+        """
+        逐条转换候选任务，只保留最终模型。当前实例必须完整读取后才能交给整理链。
+        跨页漂移或读取中断时丢弃局部结果，沿用原列表入口的重连和失败语义。
+        """
+        if callable(getattr(type(server), "iter_transfer", None)):
+            rows = iter(server.iter_transfer(tags))
+            result: list[DownloaderTorrent] = []
+            while True:
+                try:
+                    row = next(rows)
+                except StopIteration:
+                    return result
+                except Exception as exc:
+                    result.clear()
+                    logger.warning(f"分批读取下载任务中断，重新核对该实例：{exc}")
+                    break
+                result.extend(project(row))
+        tasks = server.get_completed_torrents(tags=tags, transfer=True) or []
+        return [item for task in tasks for item in project(task)]
+
+    @staticmethod
+    def _downloading_tasks(server: Any, name: str | None, tags: str | None) -> list[Any]:
+        """
+        只缩小下载中查询的范围，保留下载器原生状态、标签和归属复核。
+        """
+        from app.application.download.tasks import downloading_candidates
+
+        ids = downloading_candidates(name)
+        if ids is None:
+            return server.get_downloading_torrents(tags=tags) or []
+        return (server.get_downloading_torrents(ids=ids, tags=tags) or []) if ids else []
 
     @staticmethod
     def _normalize_query_status(

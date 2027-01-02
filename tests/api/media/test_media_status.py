@@ -40,7 +40,7 @@ async def _read(items, actor=None):
     """
     async with async_session_scope() as session:
         service = MediaStatusService(MediaServerOper(session), SessionSubscriptionRepository(session))
-        return await media.media_status(items, service, actor or SimpleNamespace(name="alice", is_superuser=False))
+        return await media.media_status(items, service, actor or SimpleNamespace(name="alice", is_superuser=False, permissions={"library": True}))
 
 
 @pytest.mark.asyncio
@@ -58,7 +58,7 @@ async def test_batch_status_keeps_owner_modes_identity_and_input_order(db, admin
           for season, user in enumerate(["alice", "alice", "bob", None], 1)],
     )
     items = [MediaStatusQuery(**identity, title="批量剧集", mtype="电视剧", season=season) for season in [3, 1]]
-    result = await _read(items, SimpleNamespace(name="alice", is_superuser=admin))
+    result = await _read(items, SimpleNamespace(name="alice", is_superuser=admin, permissions={"library": True}))
     assert [item.subscribed for item in result] == [admin, True]
     expected = {1: "normal", 2: "best_version_full"}
     if admin:
@@ -67,6 +67,11 @@ async def test_batch_status_keeps_owner_modes_identity_and_input_order(db, admin
     assert result[0].item_id == "local-item"
     assert result[0].server == "Emby-客厅"
     assert set(result[0].model_dump()) == {"item_id", "server", "subscribed", "seasons"}
+
+    # 同一部作品的订阅仍可见，撤销媒体库权限不能再返回服务器或可播放条目标识。
+    restricted = await _read(items, SimpleNamespace(name="alice", is_superuser=False, permissions={"subscribe": True}))
+    assert restricted[1].subscribed
+    assert all(row.item_id is None and row.server is None for row in restricted)
 
 
 @pytest.mark.asyncio
@@ -313,7 +318,7 @@ def test_batch_status_http_bounds_and_identity_validation():
     app = FastAPI()
     app.include_router(media.router, prefix="/media")
     app.dependency_overrides[get_media_status_service] = lambda: MediaStatusService(library, subscriptions)
-    app.dependency_overrides[get_current_active_user_async] = lambda: SimpleNamespace(name="alice", is_superuser=False)
+    app.dependency_overrides[get_current_active_user_async] = lambda: SimpleNamespace(name="alice", is_superuser=False, permissions={"library": True})
     with TestClient(app) as client:
         for payload in [[], [{}] * 51, [{"media_source": "themoviedb"}], [{"media_source": "themoviedb", "media_id": "0"}]]:
             assert client.post("/media/status", json=payload).status_code == 422
@@ -350,7 +355,7 @@ async def test_batch_status_reads_two_local_sets(count, mapping_port):
             repository = SessionSubscriptionRepository(session)
             result = await media.media_status(
                 items, MediaStatusService(MediaServerOper(session), repository),
-                SimpleNamespace(name="alice", is_superuser=False),
+                SimpleNamespace(name="alice", is_superuser=False, permissions={"library": True}),
             )
         finally:
             event.remove(engine, "before_cursor_execute", capture)
@@ -442,7 +447,7 @@ async def test_cold_status_never_converts_and_warm_status_respects_groups_and_se
         history=SimpleNamespace(media_server_repository=MediaServerOper),
         subscription=SimpleNamespace(repository=SessionSubscriptionRepository),
     )
-    actor = SimpleNamespace(name="alice", is_superuser=False)
+    actor = SimpleNamespace(name="alice", is_superuser=False, permissions={"library": True})
     async with async_session_scope() as session:
         service = get_media_status_service(session, runtime)
         cold = await media.media_status(items, service, actor)
@@ -460,3 +465,123 @@ async def test_cold_status_never_converts_and_warm_status_respects_groups_and_se
     assert warm[1].seasons == {2: "normal"}
     convert.assert_not_awaited()
     mapping_port.async_query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_disabled_external_server_is_skipped_and_falls_back_to_local_library(db, monkeypatch):
+    """
+    禁用 Emby 后即使数据库仍残留旧同步记录，状态与存在查询也必须跳过已禁用服务器并回退到本地媒体库。
+    """
+    from app.api.endpoints import mediaserver as mediaserver_endpoint
+    from app.application.mediaserver import MediaServerQueryService
+    from app.schemas.mediaserver import LOCAL_MEDIA_SERVER
+    from app.schemas.system import MediaServerConf
+    from app.schemas.token import TokenPayload
+
+    db.add(
+        MediaServerItem(
+            server="Emby", item_id="emby-999", media_source="themoviedb", media_id="999",
+            title="饥饿游戏：收获日出", year="2026", item_type="电影",
+        ),
+        MediaServerItem(
+            server="Plex", item_id="plex-888", media_source="themoviedb", media_id="888",
+            title="另一部电影", year="2026", item_type="电影",
+        ),
+    )
+
+    local_movie = LibraryCandidate(
+        "themoviedb", "999", "饥饿游戏：收获日出", "2026", "电影",
+        LOCAL_MEDIA_SERVER, "local-999", frozenset(),
+    )
+
+    async def fake_local_candidates(_token, ids, _titles):
+        """
+        模拟当前成员本地媒体库已收录 999。
+        """
+        return [local_movie] if "999" in ids else []
+
+    monkeypatch.setattr(media, "member_candidates", fake_local_candidates)
+    monkeypatch.setattr(mediaserver_endpoint, "member_candidates", fake_local_candidates)
+    monkeypatch.setattr(
+        "app.application.mediaserver.get_mediaserver_configs",
+        lambda include_disabled=False: [
+            MediaServerConf(name="Emby", type="emby", enabled=False),
+        ] if include_disabled else [],
+    )
+
+    actor = SimpleNamespace(id=7, name="alice", is_superuser=False, permissions={"library": True})
+    query_items = [
+        MediaStatusQuery(media_source="themoviedb", media_id="999", title="饥饿游戏：收获日出", year="2026", mtype="电影"),
+        MediaStatusQuery(media_source="themoviedb", media_id="888", title="另一部电影", year="2026", mtype="电影"),
+    ]
+    rows = await _read(query_items, actor)
+    assert (rows[0].server, rows[0].item_id) == (LOCAL_MEDIA_SERVER, "local-999")
+    assert (rows[1].server, rows[1].item_id) == (None, None)
+
+    async with async_session_scope() as session:
+        query_service = MediaServerQueryService(MediaServerOper(session))
+        resp = await mediaserver_endpoint.exists_local(
+            title="饥饿游戏：收获日出",
+            year="2026",
+            mtype="电影",
+            media_source=MediaSource.TMDB,
+            media_id="999",
+            season=None,
+            service=query_service,
+            _=TokenPayload(sub=7, username="alice"),
+        )
+    assert resp.success is True
+    assert resp.data == {"item": {"id": "local-999", "server": LOCAL_MEDIA_SERVER}}
+
+    # 启用 Plex、保持 Emby 禁用时：999 仍回退本地，888 命中 Plex，不能命中已禁用的 Emby。
+    monkeypatch.setattr(
+        "app.application.mediaserver.get_mediaserver_configs",
+        lambda include_disabled=False: [
+            MediaServerConf(name="Emby", type="emby", enabled=False),
+            MediaServerConf(name="Plex", type="plex", enabled=True),
+        ] if include_disabled else [MediaServerConf(name="Plex", type="plex", enabled=True)],
+    )
+    rows_with_plex = await _read(query_items, actor)
+    assert (rows_with_plex[0].server, rows_with_plex[0].item_id) == (LOCAL_MEDIA_SERVER, "local-999")
+    assert (rows_with_plex[1].server, rows_with_plex[1].item_id) == ("Plex", "plex-888")
+
+    async with async_session_scope() as session:
+        query_service = MediaServerQueryService(MediaServerOper(session))
+        resp_plex = await mediaserver_endpoint.exists_local(
+            title="另一部电影",
+            year="2026",
+            mtype="电影",
+            media_source=MediaSource.TMDB,
+            media_id="888",
+            season=None,
+            service=query_service,
+            _=TokenPayload(sub=7, username="alice"),
+        )
+    assert resp_plex.success is True
+    assert resp_plex.data == {"item": {"id": "plex-888", "server": "Plex"}}
+
+    # 清空外部服务器（MediaServers 为 None 或 []）时仍须过滤旧外部缓存且清理不误删本地媒体库投影
+    class _ClearedConfig:
+        def get(self, key):
+            return None
+
+        def all(self):
+            return {"MediaServers": None}
+
+    monkeypatch.setattr("app.application.mediaserver.get_mediaserver_configs", lambda include_disabled=False: [])
+    monkeypatch.setattr("app.application.mediaserver.get_configured_system_config", lambda: _ClearedConfig())
+    rows_cleared = await _read(query_items, actor)
+    assert (rows_cleared[0].server, rows_cleared[0].item_id) == (LOCAL_MEDIA_SERVER, "local-999")
+    assert (rows_cleared[1].server, rows_cleared[1].item_id) == (None, None)
+
+    db.add(
+        MediaServerItem(
+            server=LOCAL_MEDIA_SERVER, item_id="local-proj-1", media_source="themoviedb", media_id="999",
+            title="饥饿游戏：收获日出", year="2026", item_type="电影",
+        )
+    )
+    deleted = MediaServerOper().delete_excluded_servers([])
+    assert deleted == 2
+    assert MediaServerOper().exists(
+        media_source=MediaSource.TMDB, media_id="999", mtype="电影", server=LOCAL_MEDIA_SERVER
+    ) is not None

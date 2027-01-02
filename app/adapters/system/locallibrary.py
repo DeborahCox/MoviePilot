@@ -9,12 +9,15 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import time
+from asyncio import AbstractEventLoop
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable
-from concurrent.futures import Future
-from contextlib import ExitStack, contextmanager, suppress
+from concurrent.futures import FIRST_COMPLETED, Future, wait
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, suppress
+from contextvars import Context
 from copy import copy
 from dataclasses import dataclass
 from functools import lru_cache
@@ -26,13 +29,16 @@ from threading import BoundedSemaphore, Lock, RLock
 from typing import Any, Iterator, Literal, Optional, Self, cast
 from urllib.parse import urlencode
 from uuid import uuid4
+from weakref import ref
 
 from lxml import etree
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, computed_field
 from pydantic_core import from_json, to_json
 
+from app.adapters.cache import artwork as artwork_cache
 from app.adapters.cache.localmedia import IndexCache, LiveIndexCache
 from app.adapters.system.mediainput import smb_input
+from app.adapters.system.mediaprocess import MediaRender
 from app.adapters.system.readonlystorage import (
     StorageDirectory,
     local_children,
@@ -40,6 +46,7 @@ from app.adapters.system.readonlystorage import (
     validate_storage_path,
 )
 from app.runtime.execution import OwnedThreadPoolExecutor, submit_with_context
+from app.runtime.loop import main_loop_registry
 from app.runtime.settings import get_runtime_setting
 from app.runtime.stop import runtime_stop_state
 from app.schemas.file import FileItem
@@ -65,11 +72,18 @@ _RENDER_SLOTS = BoundedSemaphore(2)
 _PROCESS_WAIT = 3.0
 _RENDER_TIMEOUT = 45
 _RENDER_BYTES = 32 * 1024 * 1024
+_DIRECT_RENDER_BYTES = 256 * 1024 * 1024
+_INIT_RENDER_BYTES = 4 * 1024 * 1024
+_RENDER_TTL = 20.0
+_FMP4_VIDEO_CODECS = frozenset({"h264", "hevc", "h265", "av1", "vp9"})
+_FMP4_MOVFLAGS = "empty_moov+default_base_moof+frag_keyframe+negative_cts_offsets"
 # 禁止媒体容器通过外部协议发起二次请求。
 _INPUT = ["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm,mpegts,avi,mpeg,mov,mp4,m4a,3gp,3g2,mj2"]
 # 仅供内部生成的临时回环地址使用，禁用代理和本机文件协议。
-_SMB_INPUT = ["-protocol_whitelist", "http,tcp", "-http_proxy", "", *_INPUT[2:]]
+_LOOPBACK_INPUT = ["-protocol_whitelist", "http,tcp", "-http_proxy", "", *_INPUT[2:]]
 SEGMENT_SECONDS = 6
+# 只合并不超过 25 fps 一帧时长的转码尾片，避免为音轨填充或时长舍入单独转码。
+_MERGE_TAIL_MS = 40
 _COVER_BYTES = 5 * 1024 * 1024
 # 本地图片负索引中，前三项留给作品海报、背景和剧照。
 COVER_INDEX = -4
@@ -95,19 +109,37 @@ class _RenderedMedia:
     复用已鉴权的同一文件版本及分片。只持有正在运行的少量任务和短期有界输出。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, byte_limit: int | None = None) -> None:
         """
         初始化状态锁、在途任务和按访问顺序回收的数据缓存。
+
+        :param byte_limit: 独立用途的字节上限，未指定时使用转码限制
         """
+        self._byte_limit = byte_limit
         self._lock = Lock()
-        self._running: dict[tuple[object, ...], Future[bytes]] = {}
+        self._running: dict[tuple[object, ...], tuple[Future[bytes], MediaRender]] = {}
         self._cache: OrderedDict[tuple[object, ...], tuple[float, bytes]] = OrderedDict()
         self._bytes = 0
+        self._expiry_loop: ref[AbstractEventLoop] | None = None
 
     def run(self, key: tuple[object, ...], build: Callable[[], bytes]) -> bytes:
         """
         相同的并发请求等待第一个任务。失败会唤醒所有等待者，后续请求可重试。
         """
+        return self.segment(key, lambda _: build(), None)
+
+    def segment(self, key: tuple[object, ...], build: Callable[[MediaRender], bytes],
+                disconnect: Future[None] | None) -> bytes:
+        """
+        同一分片只转码一次。最后一个请求断开后允许下一次请求重建，旧进程不得覆盖新任务。
+
+        :param key: 已授权的文件版本与分片参数
+        :param build: 仅首次请求执行的生成操作
+        :param disconnect: 当前连接的断开通知
+        :return: 已完整生成的输出
+        """
+        if disconnect is not None and disconnect.done():
+            raise InterruptedError("分片请求已断开")
         with self._lock:
             if runtime_stop_state.is_system_stopped:
                 raise TimeoutError("媒体处理已停止")
@@ -115,18 +147,30 @@ class _RenderedMedia:
             if cached := self._cache.get(key):
                 self._cache.move_to_end(key)
                 return cached[1]
-            pending = self._running.get(key)
-            leader = pending is None
-            if leader:
-                if len(self._running) >= 8:
+            current = self._running.get(key)
+            if current and current[1].join(disconnect):
+                pending, job = current
+                leader = False
+            else:
+                if not current and len(self._running) >= 8:
                     raise TimeoutError("媒体处理队列已满")
-                pending = self._running[key] = Future()
-        assert pending is not None
+                pending, job = Future(), MediaRender(disconnect)
+                self._running[key] = pending, job
+                leader = True
         if not leader:
-            return pending.result(timeout=_PROCESS_WAIT + _RENDER_TIMEOUT + 22)
+            timeout = _PROCESS_WAIT + _RENDER_TIMEOUT + 22
+            if disconnect is None:
+                return pending.result(timeout=timeout)
+            signals: tuple[Future[Any], ...] = (pending, disconnect)
+            done, _ = wait(signals, timeout=timeout, return_when=FIRST_COMPLETED)
+            if disconnect in done:
+                raise InterruptedError("分片请求已断开")
+            return pending.result(timeout=0)
         try:
-            data = build()
+            job.check()
+            data = build(job)
             with self._lock:
+                job.check()
                 if data:
                     self._store(key, data)
             pending.set_result(data)
@@ -136,7 +180,8 @@ class _RenderedMedia:
             raise
         finally:
             with self._lock:
-                self._running.pop(key, None)
+                if self._running.get(key) == (pending, job):
+                    self._running.pop(key)
 
     def _expire(self) -> None:
         """
@@ -146,16 +191,50 @@ class _RenderedMedia:
         for key in [key for key, (expiry, _) in self._cache.items() if expiry <= now]:
             self._bytes -= len(self._cache.pop(key)[1])
 
+    def _schedule_expiry(self) -> None:
+        """
+        持锁时为整批缓存登记一次唤醒。清空投递上下文，避免计时器保留请求和成员数据。
+
+        仅弱引用宿主循环，重启后新循环可接管。未启动或正在关闭时仍按读取时间淘汰。
+        """
+        loop = main_loop_registry.current
+        if loop is None or (self._expiry_loop and self._expiry_loop() is loop) or not loop.is_running():
+            return
+        self._expiry_loop = ref(loop)
+        try:
+            loop.call_soon_threadsafe(self._expire_idle, loop, context=Context())
+        except RuntimeError:
+            # 检查后到投递前宿主可能已关闭，不能因此丢弃成功生成的响应。
+            self._expiry_loop = None
+
+    def _expire_idle(self, loop: AbstractEventLoop) -> None:
+        """
+        回收已到期的内容，按剩余项最早到期时间再次唤醒。缓存清空后不再轮询。
+
+        :param loop: 登记时的主循环，旧循环的迟到回调不得接管新一轮计时
+        """
+        with self._lock:
+            if self._expiry_loop is None or self._expiry_loop() is not loop:
+                return
+            self._expire()
+            if not self._cache:
+                self._expiry_loop = None
+                return
+            deadline = min(expiry for expiry, _ in self._cache.values())
+        loop.call_later(max(0.001, deadline - time.monotonic()), self._expire_idle, loop)
+
     def _store(self, key: tuple[object, ...], data: bytes) -> None:
         """
         同时限制缓存条目数与字节数，单部影片的长序列不能挤占无限内存。
         """
-        if len(data) > _RENDER_BYTES:
+        limit = self._byte_limit or _RENDER_BYTES
+        if len(data) > limit:
             return
-        while self._cache and (len(self._cache) >= 24 or self._bytes + len(data) > _RENDER_BYTES):
+        while self._cache and (len(self._cache) >= 24 or self._bytes + len(data) > limit):
             self._bytes -= len(self._cache.popitem(last=False)[1][1])
-        self._cache[key] = time.monotonic() + 20, data
+        self._cache[key] = time.monotonic() + _RENDER_TTL, data
         self._bytes += len(data)
+        self._schedule_expiry()
 
 
 _rendered_media = _RenderedMedia()
@@ -429,6 +508,8 @@ def _cover_image(encoded: str) -> bytes:
     from PIL import Image, ImageOps
 
     try:
+        if len(encoded) > ((_COVER_BYTES + 2) // 3) * 4:
+            raise ValueError
         raw = base64.b64decode(encoded, validate=True)
         if len(raw) > _COVER_BYTES:
             raise ValueError
@@ -436,7 +517,8 @@ def _cover_image(encoded: str) -> bytes:
             if source.width * source.height > 24_000_000:
                 raise ValueError
             source.thumbnail((1600, 1600))
-            image = ImageOps.exif_transpose(source).convert("RGB")
+            ImageOps.exif_transpose(source, in_place=True)
+            image = source if source.mode == "RGB" else source.convert("RGB")
             image.info.clear()
             output = BytesIO()
             image.save(output, "JPEG", quality=88)
@@ -699,6 +781,248 @@ def _file_stamp(item: FileItem) -> _Stamp:
     modified = item.modify_time_ns or int((item.modify_time or 0) * 1_000_000_000)
     return (int(identity(item.storage, item.drive_id)[:15], 16), int(identity(item.fileid or item.path)[:15], 16),
             modified, item.change_time_ns or 0, item.size or 0)
+
+
+# 缩略图与转码分开计费。最多同时处理两张，繁忙时沿用原图路径。
+_artwork_slots = BoundedSemaphore(2)
+_artwork_cache = _RenderedMedia(byte_limit=6 * 1024 * 1024)
+_POSTER_MAX_PIXELS = 16_000_000
+
+
+def _share_revision(directory: StorageDirectory, item: FileItem) -> tuple[object, ...] | None:
+    """
+    将已鉴权的 SMB 实例配置、分库根和精确文件版本绑定，不在缓存中持有连接信息。
+
+    :param directory: 已授权的根目录
+    :param item: 本次严格查询返回的文件
+    :return: 可供短期复用的身份，时间精度不足则禁用
+    """
+    if directory.kind != "smb" or not item.modify_time_ns or not item.change_time_ns or not item.size:
+        return None
+    account = storage_account(directory.storage, directory.kind)
+    return directory.storage, str(directory.root), identity(account.model_dump_json()), _file_stamp(item)
+
+
+def _vips_posters(data: bytes, source: tuple[int, int], sizes: dict[int, int],
+                  profile: bytes | None, stopped: Callable[[], bool]) -> dict[int, bytes] | None:
+    """
+    用独立的 libvips 进程逐档顺序缩放，标准输入和输出只传 JPEG，不传路径和账号。
+
+    :param data: 已鉴权、限制字节数和像素数的 JPEG
+    :param source: 原图宽高
+    :param sizes: 服务端核定的目标宽高
+    :param profile: 必须保留的原图色彩配置
+    :param stopped: 宿主关闭或扫描代已过期
+    :return: 小于原图的有效缩略图，命令不可用或结果异常时返回 None
+    """
+    from PIL import Image
+
+    binary = shutil.which("vips")
+    if not binary:
+        return None
+    # 保持普通图原有的 JPEG 质量，大幅海报保留高密度屏的文字细节。
+    quality = 97 if source[0] * source[1] >= 8_000_000 else 94
+    metadata = "keep=icc" if profile else "strip"
+    output = f".jpg[Q={quality},{metadata},optimize-coding,subsample-mode=off]"
+    results = {}
+    deadline = time.monotonic() + 4
+    try:
+        for width, height in sizes.items():
+            if stopped():
+                return {}
+            command = [
+                binary, "resize", "stdin[access=sequential,fail-on=error]", output,
+                str(width / source[0]), "--vscale", str(height / source[1]), "--gap", "2",
+                "--vips-concurrency=1",
+            ]
+            content = subprocess.run(
+                command, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env={**os.environ, "VIPS_BLOCK_UNTRUSTED": "1"}, check=True, timeout=deadline - time.monotonic(),
+            ).stdout
+            if stopped():
+                return {}
+            if not content.endswith(b"\xff\xd9"):
+                return None
+            if len(content) >= len(data):
+                continue
+            with Image.open(BytesIO(content), formats=("JPEG",)) as image:
+                if image.size != (width, height) or image.mode != "RGB" or image.info.get("icc_profile") != profile:
+                    return None
+            results[width] = content
+        return results
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _poster_variants(data: bytes, widths: Iterable[int], stopped: Callable[[], bool]) -> dict[int, bytes]:
+    """
+    一次读取压缩原图，各尺寸独立缩小。正常路径只在宿主检查文件头，命令失效时兼容旧环境。
+
+    :param data: 已限制大小的 JPEG 内容
+    :param widths: 缓存缺失的像素宽度
+    :param stopped: 生成下一档之前的停止检查
+    :return: 有收益的缩略图，缺少的档位沿用原图
+    """
+    from PIL import Image
+
+    results = {}
+    try:
+        with Image.open(BytesIO(data), formats=("JPEG",)) as image:
+            pixels = image.width * image.height
+            if (image.mode != "RGB" or pixels > _POSTER_MAX_PIXELS
+                    or image.height > image.width * 3 or image.getexif().get(274, 1) != 1):
+                return {}
+            profile = image.info.get("icc_profile")
+            sizes = {width: max(1, round(image.height * width / image.width))
+                     for width in sorted(widths, reverse=True) if width in (512, 768, 1280) and width < image.width}
+            if not sizes or stopped():
+                return {}
+            encoded = _vips_posters(data, image.size, sizes, profile, stopped)
+            if encoded is not None:
+                return encoded
+            # 先做最大档，以便后续较小档复用大块分配。写入顺序仍由调用方决定。
+            for width, height in sizes.items():
+                if stopped():
+                    break
+                # Pillow 的上下文管理器只处理文件句柄。下一档缩放前显式释放像素缓冲。
+                resized = image.resize((width, height), Image.Resampling.LANCZOS, reducing_gap=2.0)
+                with closing(resized), BytesIO() as output:
+                    resized.save(output, format="JPEG", quality=94, subsampling=0, icc_profile=profile)
+                    if output.tell() < len(data):
+                        results[width] = output.getvalue()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return {}
+    return results
+
+
+def _resize_poster(data: bytes, width: int) -> bytes:
+    """
+    按需生成单档缩略图，无收益、格式不符或解码失败时返回原始字节。
+
+    :param data: 已限制大小的源图
+    :param width: 卡片需要的像素宽度
+    :return: JPEG 缩略图或原图
+    """
+    return _poster_variants(data, (width,), lambda: False).get(width, data)
+
+
+def _poster_key(folder: LocalFolder, path: Path, revision: tuple[object, ...]) -> str:
+    """
+    使用分库根、相对路径及文件版本生成本机缓存键，避免同名媒体串图。
+
+    :param folder: 已授权分库
+    :param path: 图片路径
+    :param revision: 源文件版本
+    :return: 分库范围的缓存标识
+    """
+    return identity(folder.root_key(), str(path.relative_to(folder.root)), revision)
+
+
+def _poster_revision(directory: StorageDirectory, item: FileItem) -> tuple[object, ...] | None:
+    """
+    网盘缩略图按实例、文件编号、修改版本及大小隔离，临时下载地址不参与索引或缓存。
+
+    :param directory: 当前分库授权的存储目录
+    :param item: 已由存储驱动严格查询的文件
+    :return: 可安全复用的图片版本，缺少文件标识或修改时间时直接沿用原图
+    """
+    if directory.kind == "smb":
+        return _share_revision(directory, item)
+    if not item.fileid or not item.size or not (item.modify_time_ns or item.modify_time):
+        return None
+    account = storage_account(directory.storage, directory.kind)
+    return directory.storage, str(directory.root), identity(account.model_dump_json()), _file_stamp(item)
+
+
+def _poster_source(
+    folder: LocalFolder, path: Path, remote_item: FileItem | None = None,
+) -> tuple[tuple[object, ...], Callable[[], bytes]] | None:
+    """
+    每次取图先复核源文件身份。只有缓存未命中时才打开文件，并检查读取期间的变化。
+
+    :param folder: 已授权分库
+    :param path: 图片路径
+    :param remote_item: 当前取流请求已经严格核验的远端文件，避免回退原图时重复查询
+    :return: 文件身份和受限读取函数，无法确认身份时返回 None
+    """
+    remote = folder.remote
+    if remote:
+        item = remote_item or remote.get(path)
+        if (item.storage != remote.storage or item.type != "file" or Path(item.path or "") != path
+                or not path.is_relative_to(remote.root) or not validate_storage_path(path)):
+            return None
+        shared = _poster_revision(remote, item)
+        if not shared or not 128 * 1024 <= (item.size or 0) <= _COVER_BYTES:
+            return None
+
+        def read_shared() -> bytes:
+            """
+            一次读取所有档位共用的共享源文件。
+            """
+            data = remote.read_small(item, item.size or 0)
+            return data if _poster_revision(remote, remote.get(path)) == shared else b""
+
+        return shared, read_shared
+    if not contained(folder.root, path):
+        return None
+    info = path.stat()
+    if not 128 * 1024 <= info.st_size <= _COVER_BYTES:
+        return None
+    stamp = _stamp(info)
+
+    def read_local() -> bytes:
+        """
+        读取本地普通文件并比对实际句柄版本。
+        """
+        with path.open("rb") as handle:
+            data = handle.read(info.st_size + 1)
+            return data if len(data) == info.st_size and _stamp(os.fstat(handle.fileno())) == stamp else b""
+
+    return stamp, read_local
+
+
+def poster_image(folder: LocalFolder, path: Path, width: int, *, remote_item: FileItem | None = None) -> bytes | None:
+    """
+    先查当前源版本的本机缩略图，未就绪时按需补齐；无收益时由调用方直接流式返回原图。
+
+    :param folder: 当前成员已授权的图片分库
+    :param path: 从卡片索引解析的图片路径
+    :param width: 固定的像素档位
+    :param remote_item: 本次请求已确认的远端文件，仅在网盘或 SMB 浏览时传入
+    :return: 可直接返回的图片内容，无法处理时回退原有取流逻辑
+    """
+    if width not in (512, 768, 1280) or path.suffix.lower() not in (".jpg", ".jpeg"):
+        return None
+    try:
+        source = _poster_source(folder, path, remote_item)
+        if not source:
+            return None
+        revision, read = source
+        key = _poster_key(folder, path, revision)
+        target = artwork_cache.location(key, width)
+
+        def load() -> bytes:
+            """
+            磁盘命中不占用解码名额，繁忙时不阻塞原图。
+            """
+            cached = artwork_cache.read(target)
+            if cached is not None:
+                return cached
+            if not _artwork_slots.acquire(blocking=False):
+                return b""
+            try:
+                data = read()
+                if not data.startswith(bytes.fromhex("ffd8ff")):
+                    return b""
+                resized = _resize_poster(data, width)
+                artwork_cache.save(target, resized if resized is not data else b"", warm=False)
+                return resized
+            finally:
+                _artwork_slots.release()
+
+        return _artwork_cache.run((key, width), load) or None
+    except (OSError, ValueError):
+        return None
 
 
 def _directory_entries(directory: Path, stamp: _Stamp, items: Iterable[FileItem], *,
@@ -997,11 +1321,12 @@ class _DirectoryState:
         self._destination = None
         return self
 
-    def publish(self, entries: dict[Path, DirectorySnapshot]) -> None:
+    def publish(self, entries: dict[Path, DirectorySnapshot], *, changed: frozenset[Path] | None = None) -> None:
         """
         以不可变回执替换旧目录，目录变化才切换版本。缓存故障不能阻止当次扫描。
 
         :param entries: 完整、身份已验证的清单，空字典表示根目录已失效
+        :param changed: 从当前完整清单实际比较得到的增删改路径，跨代或无法比较时重新编码全部分块
         """
         if not entries:
             self.version = object()
@@ -1010,7 +1335,7 @@ class _DirectoryState:
             self._parts = None
             return
         if self._partitioned:
-            self._publish_parts(entries)
+            self._publish_parts(entries, changed)
             return
         data = to_json({identity(str(path)): self._row(entry) for path, entry in entries.items()})
         digest = hashlib.sha256(data).digest()
@@ -1043,16 +1368,28 @@ class _DirectoryState:
         """
         return index_cache(self.root, f"{self._category}-part-{prefix}-{slot}")
 
-    def _publish_parts(self, entries: dict[Path, DirectorySnapshot]) -> None:
+    def _publish_parts(self, entries: dict[Path, DirectorySnapshot], changed: frozenset[Path] | None) -> None:
         """
-        每次仅编码一个目录分块，全部写成功后才形成可持久化的目录回执。
+        仅重编码变化或无法核验的目录分块。复用前仍须校验原文件，避免发布前丢失缓存。
+
+        :param entries: 本轮完整目录
+        :param changed: 已核对的同代差异，不能直接使用上游的刷新提示
         """
+        previous = self._parts or {}
+        reuse = {}
+        if previous and self._digest and changed is not None and len(changed) < len(entries):
+            dirty = {identity(str(path))[:2] for path in changed}
+            reuse = {key: (slot, digest) for key, (slot, digest) in previous.items()
+                     if key not in dirty and self._part(key, slot).verified(digest)}
+            if not changed and len(reuse) == len(previous):
+                self._destination = None
+                return
         buckets: dict[str, list[tuple[str, Path]]] = defaultdict(list)
         for path in entries:
             key = identity(str(path))
-            buckets[key[:2]].append((key, path))
-        previous = self._parts or {}
-        parts: dict[str, tuple[int, bytes]] = {}
+            if key[:2] not in reuse:
+                buckets[key[:2]].append((key, path))
+        parts: dict[str, tuple[int, bytes]] = reuse
         for prefix, bucket in sorted(buckets.items()):
             data = to_json({key: [str(path.relative_to(self.root)), self._row(entries[path])]
                             for key, path in sorted(bucket)})
@@ -1069,6 +1406,7 @@ class _DirectoryState:
                     self.stamp, self.count = entries[self.root].stamp, len(entries)
                     return
                 parts[prefix] = slot, digest
+        parts = dict(sorted(parts.items()))
         digest = hashlib.sha256(to_json([(key, value[1].hex()) for key, value in parts.items()])).digest()
         if digest != self._digest:
             self.version = object()
@@ -1887,7 +2225,7 @@ class StorageTree(_SnapshotReader):
             with self._lock:
                 self._record_directory_changes(previous, current)
                 before = self._state.version
-                self._state.publish(current)
+                self._state.publish(current, changed=self._changed_directories)
                 if self._state.version is before:
                     self._state.release()
                 self._complete = True
@@ -1931,6 +2269,123 @@ def verified_tree(folder: LocalFolder, directories: dict[str, Any]) -> FolderTre
     if not candidate.confirmed() or not candidate.readable():
         raise OSError("媒体库根目录已变化")
     return candidate
+
+
+def _artwork_widths(root: Path, path: Path, name: str, stamp: _Stamp) -> tuple[int, ...]:
+    """
+    从已提交目录条目识别常见海报与横版图，排除越界路径和无需缩小的文件。
+
+    :param root: 分库授权根
+    :param path: 清单内的图片路径
+    :param name: 清单内的单个文件名
+    :param stamp: 索引时记录的文件版本
+    :return: 该类型的预热宽度，空元组表示按需读取
+    """
+    if (path.suffix.lower() not in (".jpg", ".jpeg") or not 128 * 1024 <= stamp[-1] <= _COVER_BYTES
+            or not path.is_relative_to(root) or path.name != name or ".." in path.parts):
+        return ()
+    stem = path.stem.lower()
+    if stem.endswith(("-thumb", "-fanart", "-backdrop")) or stem in ("backdrop", "fanart", "thumb"):
+        return 1280, 768
+    if stem.endswith("-poster") or stem in ("poster", "cover", "folder"):
+        return 768, 512, 1280
+    return ()
+
+
+def _missing_artwork(key: str, widths: tuple[int, ...], full: set[Path]) -> dict[int, Path]:
+    """
+    打开共享原图之前排除已有缩略图和本批次放不下的分区。
+
+    :param key: 已提交的源文件版本摘要
+    :param widths: 本次需要的图片宽度
+    :param full: 当前批次已满的分区
+    :return: 仍需生成的尺寸及其缓存路径
+    """
+    missing = {}
+    for width in widths:
+        target = artwork_cache.location(key, width)
+        if target.parent in full or target.is_file():
+            continue
+        if artwork_cache.deferred(target):
+            full.add(target.parent)
+        else:
+            missing[width] = target
+    return missing
+
+
+def _warm_variants(data: bytes, missing: dict[int, Path], full: set[Path], stopped: Callable[[], bool]) -> int:
+    """
+    共用同一份压缩原图生成缺失的尺寸，预热不会驱逐已经生成的图片。
+
+    :param data: 已核对版本的源图
+    :param missing: 待写入的宽度及缓存路径
+    :param full: 当前批次已满的分区
+    :param stopped: 宿主停止或批次过期信号
+    :return: 本次实际写入的缩略图数量
+    """
+    if not data.startswith(bytes.fromhex("ffd8ff")):
+        return 0
+    with _artwork_slots:
+        variants = _poster_variants(data, missing, stopped)
+    written = 0
+    for width, target in missing.items():
+        if stopped():
+            break
+        if not artwork_cache.save(target, variants.get(width, b""), warm=True):
+            full.add(target.parent)
+        elif width in variants:
+            written += 1
+    return written
+
+
+def warm_artwork(folder: LocalFolder, manifest: dict[str, Any], revision: str, stopped: Callable[[], bool]) -> int:
+    """
+    从已提交清单预热海报和剧照。单独的读者不占用在线目录锁，也不再列举共享目录。
+
+    :param folder: 本次成功发布的分库
+    :param manifest: 只包含已提交目录位置和摘要的回执
+    :param revision: 发布时生效的配置版本
+    :param stopped: 宿主退出或批次过期信号
+    :return: 已生成的有效缩略图数量
+    """
+    remote = folder.remote
+    if remote and remote.kind != "smb":
+        return 0
+    tree = StorageTree(remote) if remote else _DirectoryTree(folder.root)
+    tree.resume(manifest, pending=False)
+    account = identity(storage_account(remote.storage, remote.kind).model_dump_json()) if remote else ""
+    config = library_config_path() / "media-libraries.json"
+    generated = 0
+    full: set[Path] = set()
+    failures = 0
+    for directory, entry in tree.publication_directories():
+        if stopped():
+            break
+        for name, stamp in entry.sidecars.items():
+            path = directory / name
+            if not (widths := _artwork_widths(folder.root, path, name, stamp)):
+                continue
+            expected = (remote.storage, str(remote.root), account, stamp) if remote else stamp
+            key = _poster_key(folder, path, expected)
+            missing = _missing_artwork(key, widths, full)
+            if failures >= 3 or (len(full) == 64 and not missing):
+                return generated
+            if not missing:
+                continue
+            if stopped() or _read_settings(config)[0] != revision:
+                return generated
+            try:
+                source = _poster_source(folder, path)
+                if not source or source[0] != expected:
+                    continue
+                generated += _warm_variants(source[1](), missing, full, stopped)
+                # 单个后台任务让出处理时间，前台始终有独立的解码名额。
+                time.sleep(0.05)
+                failures = 0
+            except (OSError, ValueError):
+                failures += 1
+                continue
+    return generated
 
 
 def inventory(root: Path) -> tuple[Path, ...]:
@@ -2287,6 +2742,55 @@ def backdrop_artwork(root: Path, path: Path, kind: str, sidecars: Optional[Sidec
     return _pick_image(root, names, sidecars)
 
 
+def _parse_bit_depth(row: dict[str, Any]) -> int | None:
+    """
+    从原始采样位深、像素格式或编码档位推断视频轨道位深。
+
+    :param row: 探测到的原始视频流字典
+    :return: 像素位深（8、10、12、16），无法判定时为空
+    """
+    raw_bits = row.get("bits_per_raw_sample")
+    if isinstance(raw_bits, (str, int)) and raw_bits not in ("", "0", 0):
+        with suppress(ValueError):
+            parsed = int(raw_bits)
+            if parsed in (8, 10, 12, 16):
+                return parsed
+    pix_fmt = str(row.get("pix_fmt") or "").lower()
+    if any(token in pix_fmt for token in ("p12", "12le", "12be")):
+        return 12
+    if any(token in pix_fmt for token in ("p10", "10le", "10be")):
+        return 10
+    if pix_fmt.startswith(("yuv", "nv12", "gbrp", "rgb", "bgr")):
+        return 8
+    if "10" in str(row.get("profile") or ""):
+        return 10
+    return None
+
+
+def _parse_frame_rate(raw: object) -> float | None:
+    """
+    将 ffprobe 有理数或浮点帧率归一化为有限正数。
+
+    :param raw: avg_frame_rate 原始字段，如 24000/1001
+    :return: 保留三位小数的平均帧率，无效时为空
+    """
+    if not isinstance(raw, (str, int, float)) or not raw:
+        return None
+    text = str(raw).strip()
+    try:
+        if "/" in text:
+            num_text, den_text = text.split("/", 1)
+            numerator, denominator = float(num_text), float(den_text)
+            if numerator <= 0 or denominator <= 0:
+                return None
+            fps = numerator / denominator
+        else:
+            fps = float(text)
+    except ValueError:
+        return None
+    return round(fps, 3) if 0 < fps <= 240 else None
+
+
 def _track(row: dict[str, Any]) -> MediaServerMediaStream:
     """
     归一化视频、音频与字幕信息，不转发可能含路径的附件。
@@ -2296,11 +2800,17 @@ def _track(row: dict[str, Any]) -> MediaServerMediaStream:
     """
     tags = row.get("tags", {})
     flags = row.get("disposition", {})
+    is_video = row.get("codec_type") == "video"
+    raw_profile = row.get("profile")
+    profile = str(raw_profile) if raw_profile not in (None, "", "unknown") else None
     dynamic_range = {"smpte2084": "PQ", "arib-std-b67": "HLG", "bt709": "SDR"}.get(row.get("color_transfer", ""))
     return MediaServerMediaStream(
         index=row.get("index"), type=row["codec_type"], codec=row.get("codec_name"),
         language=tags.get("language"), title=tags.get("title"), width=row.get("width"), height=row.get("height"),
         channels=row.get("channels"), channel_layout=row.get("channel_layout"), video_range=dynamic_range,
+        profile=profile,
+        bit_depth=_parse_bit_depth(row) if is_video else None,
+        frame_rate=_parse_frame_rate(row.get("avg_frame_rate")) if is_video else None,
         is_default=bool(flags.get("default")), is_forced=bool(flags.get("forced")),
     )
 
@@ -2322,7 +2832,7 @@ def _probe(path: Path, stamp: int, size: int, smb: Optional[tuple[str, Path]] = 
             return _probe_input(str(path), _INPUT)
         directory = StorageDirectory(smb[0], "smb", smb[1])
         with smb_input(directory, path) as location:
-            return _probe_input(location, _SMB_INPUT)
+            return _probe_input(location, _LOOPBACK_INPUT)
 
 
 def _probe_input(location: str, options: list[str]) -> dict[str, Any]:
@@ -2334,7 +2844,8 @@ def _probe_input(location: str, options: list[str]) -> dict[str, Any]:
     :return: 媒体探测结果
     """
     command = ["ffprobe", "-v", "error", *options, "-show_entries",
-               "format=duration,bit_rate:stream=index,codec_type,codec_name,width,height,channels,channel_layout,"
+               "format=duration,bit_rate:stream=index,codec_type,codec_name,profile,bits_per_raw_sample,"
+               "avg_frame_rate,width,height,channels,channel_layout,"
                "color_transfer,color_space,pix_fmt:stream_tags=language,title:stream_disposition=default,forced:chapter=start_time:"
                "chapter_tags=title", "-of", "json", location]
     result = subprocess.run(command, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -2412,6 +2923,25 @@ def _chapter_record(source_id: str, path: Path) -> dict[str, Any]:
     return {}
 
 
+# 片尾识别与离线章节去重共用标题，避免把「片尾结束」或片头字幕当成正片结束。
+_CREDITS_TITLES = frozenset({
+    "credits", "end credits", "ending", "ending credits", "closing credits", "ed", "outro", "片尾", "片尾曲", "片尾字幕",
+})
+
+
+def credits_start_ms(source: MediaServerMediaSource) -> int:
+    """
+    只取所选版本后半段明确命名的片尾，保留片尾后的彩蛋。
+
+    :param source: 已合并内封章节和离线检测结果的播放版本
+    :return: 最早的有效片尾起点，单位为毫秒，零表示未识别
+    """
+    duration = source.duration_ms or 0
+    return min((chapter.start_ms for chapter in source.chapters
+                if not chapter.preview_only and duration // 2 <= chapter.start_ms < duration
+                and chapter.title.strip().casefold() in _CREDITS_TITLES), default=0)
+
+
 def apply_detected_chapters(path: Path, original: MediaServerMediaSource) -> None:
     """
     将重复片段检测结果转换为各端已支持的命名章节，优先保留片源已有边界和片尾彩蛋。
@@ -2428,7 +2958,7 @@ def apply_detected_chapters(path: Path, original: MediaServerMediaSource) -> Non
     names = {chapter.title.strip().casefold() for chapter in original.chapters}
     kinds = (
         ("intro", "片头", {"opening", "intro", "op", "opening credits", "片头", "片头曲", "片頭"}),
-        ("credits", "片尾", {"credits", "end credits", "ending", "ending credits", "ed", "outro", "片尾", "片尾曲", "片尾字幕"}),
+        ("credits", "片尾", _CREDITS_TITLES),
     )
     for key, title, aliases in kinds:
         window = _window(raw.get(key), original.duration_ms, key == "intro")
@@ -2501,7 +3031,7 @@ def _populate_source(info: MediaServerMediaSource, path: Path, stamp: int,
 @lru_cache(maxsize=4)
 def _ffmpeg_capabilities(binary: str, stamp: int) -> frozenset[str]:
     """
-    读取当前可执行文件编入的编码器和滤镜。替换程序后自动重新检查。
+    读取当前可执行文件编入的编码器、滤镜和复用器。替换程序后自动重新检查。
 
     :param binary: 已定位的 FFmpeg 路径
     :param stamp: 程序最后修改时间
@@ -2510,7 +3040,7 @@ def _ffmpeg_capabilities(binary: str, stamp: int) -> frozenset[str]:
     del stamp
     names = set()
     with _process_slot(_PROBE_SLOTS):
-        for option in ("-encoders", "-filters"):
+        for option in ("-encoders", "-filters", "-muxers"):
             result = subprocess.run(
                 [binary, "-nostdin", "-hide_banner", option], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, check=True, timeout=5,
@@ -2537,9 +3067,36 @@ def conversion_capabilities() -> frozenset[str]:
         return frozenset()
 
 
+def supports_adaptive(duration: int, hdr: bool) -> bool:
+    """
+    本地和媒体服务器视频共用点播时长上限、编码器与动态范围转换要求。
+
+    :param duration: 服务端取得的版本时长，单位为毫秒
+    :param hdr: 是否需要映射到标准动态范围
+    :return: 能否生成两档 H.264 和 AAC 兼容分片
+    """
+    if not 0 < duration <= 43200000:
+        return False
+    required = {"libx264", "scale", "format", "aac"}
+    if hdr:
+        required.update({"zscale", "tonemap"})
+    return required <= conversion_capabilities()
+
+
+def default_audio_track(streams: list[MediaServerMediaStream]) -> MediaServerMediaStream | None:
+    """
+    按播放器默认选轨顺序定位首条音轨，优先使用显式标记为默认的音频流。
+
+    :param streams: 媒体源探测到的全部轨道
+    :return: 默认音频轨道，无音轨时为空
+    """
+    audios = [track for track in streams if track.type == "audio"]
+    return next((track for track in audios if track.is_default), audios[0]) if audios else None
+
+
 def compatible(original: MediaServerMediaSource) -> list[MediaServerMediaSource]:
     """
-    为可转换视频列出副本，原画始终在前。保留原视频的版本只针对普通 H.264。
+    为可转换视频列出副本，原画始终在前。支持分段 MP4 复用时提供保留原视频码流的直通档以启用客户端硬件解码。
 
     :param original: 经过探测的源信息
     :return: 可按需生成的兼容版本
@@ -2550,18 +3107,22 @@ def compatible(original: MediaServerMediaSource) -> list[MediaServerMediaSource]
     features = conversion_capabilities()
     if not features:
         return []
-    audio = next((track for track in original.streams if track.type == "audio"), None)
+    audio = default_audio_track(original.streams)
     options: list[tuple[str, str]] = []
+    video_codec = (video.codec or "").lower()
+    audio_codec = (audio.codec or "").lower() if audio else ""
+    if "mp4" in features and video_codec in _FMP4_VIDEO_CODECS:
+        if not audio or audio_codec == "aac":
+            options.append(("fmp4", "原画直通 (fMP4) · 保留音画"))
+        elif "aac" in features:
+            options.append(("fmp4", "原画直通 (fMP4) · AAC 音频"))
     hdr = video.video_range in {"HLG", "PQ"}
     if video.codec == "h264" and not hdr and 0 < (original.bitrate or 0) < 16000000:
         if not audio or audio.codec == "aac":
             options.append(("remux", "仅转换封装 · 保留音画"))
         elif "aac" in features:
             options.append(("aac", "保留视频 · AAC 音频"))
-    required = {"libx264", "scale", "format", "aac"}
-    if hdr:
-        required.update({"zscale", "tonemap"})
-    if required <= features:
+    if supports_adaptive(original.duration_ms or 0, hdr):
         options.append(("auto", "自适应 · 480p / 720p"))
         options.append(("720", "兼容 720p · H.264 + AAC"))
     return [MediaServerMediaSource(id=f"{original.id}_{profile}", name=name, container="hls",
@@ -2570,9 +3131,50 @@ def compatible(original: MediaServerMediaSource) -> list[MediaServerMediaSource]
 
 
 @lru_cache(maxsize=48)
+def segment_times(duration: int) -> tuple[float, ...]:
+    """
+    为重编码的各档生成对齐的时间轴。过短的尾片并入前一片，保留完整播放时长。
+
+    :param duration: 已核验的视频时长，单位为毫秒
+    :return: 从零开始的分片秒数边界
+    """
+    starts = range(0, math.ceil(duration / 1000), SEGMENT_SECONDS)
+    if len(starts) > 1 and duration - starts[-1] * 1000 <= _MERGE_TAIL_MS:
+        starts = starts[:-1]
+    return (*starts, duration / 1000)
+
+
+def _keyframe_timestamp(line: bytes) -> float | None:
+    """
+    解析数据包头中的关键帧解码时间，兼容旧版单列帧时间戳探测结果。
+
+    :param line: ffprobe CSV 单行输出
+    :return: 关键帧起始秒数，非关键帧或无效行返回空值
+    """
+    stripped = line.strip()
+    if not stripped:
+        return None
+    columns = stripped.split(b",")
+    if len(columns) >= 3:
+        if b"K" not in columns[2]:
+            return None
+        for index in (1, 0):
+            token = columns[index].strip()
+            if token and (token[:1].isdigit() or token[:1] in (b"+", b"-")):
+                with suppress(ValueError):
+                    return max(0.0, float(token))
+        return None
+    if not stripped[:1].isdigit():
+        return None
+    with suppress(ValueError):
+        return float(columns[0])
+    return None
+
+
+@lru_cache(maxsize=48)
 def boundaries(path: Path, stamp: int, duration: int, copy_video: bool) -> tuple[float, ...]:
     """
-    保留视频时必须从关键帧开始。限时探测，失败时不输出无法独立解码的片段。
+    保留视频时必须从关键帧开始。通过数据包头限时扫描关键帧而不逐帧软解，失败时不输出无法独立解码的片段。
 
     :param path: 已校验的源文件
     :param stamp: 文件变更标识
@@ -2582,24 +3184,48 @@ def boundaries(path: Path, stamp: int, duration: int, copy_video: bool) -> tuple
     """
     del stamp
     if not copy_video:
-        return (*range(0, math.ceil(duration / 1000), SEGMENT_SECONDS), duration / 1000)
-    command = ["ffprobe", "-v", "error", *_INPUT, "-threads", "2", "-skip_frame", "nokey",
-               "-select_streams", "v:0", "-show_frames", "-show_entries", "frame=best_effort_timestamp_time",
+        return segment_times(duration)
+    command = ["ffprobe", "-v", "error", *_INPUT, "-threads", "2", "-select_streams", "v:0",
+               "-show_packets", "-show_entries", "packet=pts_time,dts_time,flags",
                "-of", "csv=p=0", str(path)]
     with _process_slot(_PROBE_SLOTS):
         result = subprocess.run(command, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 check=True, timeout=25)
     points = [0.0]
+    min_step = SEGMENT_SECONDS - 0.25
     for line in result.stdout.splitlines():
-        if not line[:1].isdigit():
+        stamp_seconds = _keyframe_timestamp(line)
+        if stamp_seconds is None:
             continue
-        stamp_seconds = float(line.split(b",", 1)[0])
-        if points[-1] + SEGMENT_SECONDS <= stamp_seconds < duration / 1000 - 0.25:
+        if points[-1] + min_step <= stamp_seconds < duration / 1000 - 0.25:
             points.append(stamp_seconds)
     points.append(duration / 1000)
     if max(end - start for start, end in zip(points, points[1:])) > 15:
         raise ValueError("关键帧间隔过长")
     return tuple(points)
+
+
+def fmp4_playlist(url: str, points: tuple[float, ...]) -> bytes:
+    """
+    生成携带初始化段映射的分段 MP4（HLS v7 / CMAF）同源点播清单，供客户端原画直通硬件解码。
+
+    :param url: 不含身份凭据的同源相对地址
+    :param points: 含起点与终点的关键帧分片时间表
+    :return: UTF-8 编码的 HLS 媒体清单
+    """
+    lengths = [end - start for start, end in zip(points, points[1:])]
+    lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:7",
+        f"#EXT-X-TARGETDURATION:{math.ceil(max(lengths))}",
+        "#EXT-X-MEDIA-SEQUENCE:0",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        "#EXT-X-INDEPENDENT-SEGMENTS",
+        f'#EXT-X-MAP:URI="{url}&segment=init.mp4"',
+    ]
+    for index, seconds in enumerate(lengths):
+        lines.extend([f"#EXTINF:{seconds:.6f},", f"{url}&segment={index}.m4s"])
+    return ("\n".join([*lines, "#EXT-X-ENDLIST", ""])).encode()
 
 
 def playlist(url: str, points: tuple[float, ...]) -> bytes:
@@ -2739,55 +3365,197 @@ def _video_options(mode: str, hdr: bool, start: float, burn: BurnTrack | None) -
             "-maxrate", f"{peak}k", "-bufsize", f"{peak * 2}k"]
 
 
-def render(path: Path, start: float, mode: str, hdr: bool = False, length: float = SEGMENT_SECONDS,
-           burn: BurnTrack | None = None, *, remote: Optional[StorageDirectory] = None) -> bytes:
+def _split_fmp4_boxes(data: bytes) -> tuple[bytes, bytes]:
+    """
+    拆分分段 MP4 输出中的初始化头（ftyp/moov）与媒体片段（moof/mdat），剔除尾部随机访问索引。
+
+    :param data: FFmpeg 输出的分段 MP4 字节流
+    :return: (初始化段字节, 媒体分片字节)
+    """
+    init = bytearray()
+    media = bytearray()
+    offset = 0
+    total = len(data)
+    while offset + 8 <= total:
+        size, box_type = struct.unpack(">I4s", data[offset : offset + 8])
+        header = 8
+        if size == 1:
+            if offset + 16 > total:
+                raise ValueError("分段 MP4 扩展长度头不完整")
+            size = struct.unpack(">Q", data[offset + 8 : offset + 16])[0]
+            header = 16
+        elif size == 0:
+            size = total - offset
+        if size < header or offset + size > total:
+            raise ValueError("分段 MP4 盒子长度越界")
+        chunk = data[offset : offset + size]
+        if box_type in (b"ftyp", b"moov"):
+            init.extend(chunk)
+        elif box_type != b"mfra":
+            media.extend(chunk)
+        offset += size
+    if offset != total:
+        raise ValueError("分段 MP4 尾部存在未闭合字节")
+    return bytes(init), bytes(media)
+
+
+def _fmp4_command(path: Path, options: list[str], start: float, length: float, mode: str,
+                  video_codec: str | None, copy_audio: bool, audio_index: int | None) -> tuple[list[str], int]:
+    """
+    构造按需生成分段 MP4 初始化段或媒体分片的 FFmpeg 命令，保留原始视频码流供客户端硬件解码。
+
+    :param path: 已授权的本地媒体路径
+    :param options: 输入协议与封装白名单参数
+    :param start: 分片解码时间起点（秒）
+    :param length: 分片持续时长（秒）
+    :param mode: fmp4_init 或 fmp4
+    :param video_codec: 源视频轨道编码名，HEVC 需补齐 hvc1 标签以兼容浏览器与 Apple 解码器
+    :param copy_audio: 默认音轨是否已为可直接封装的 AAC
+    :param audio_index: 默认音轨在输入文件中的流序号
+    :return: (FFmpeg 参数列表, 输出字节上限)
+    """
+    audio_map = f"0:{audio_index}" if audio_index is not None and audio_index >= 0 else "0:a:0?"
+    video_args = ["-map", "0:v:0", "-c:v", "copy"]
+    if (video_codec or "").lower() in {"hevc", "h265"}:
+        video_args.extend(["-tag:v", "hvc1"])
+    audio_args = ["-map", audio_map, *(["-c:a", "copy"] if copy_audio else ["-c:a", "aac", "-ac", "2", "-b:a", "192k"])]
+    if mode == "fmp4_init":
+        command = [
+            "ffmpeg", "-nostdin", "-v", "error", *options, "-threads", "2",
+            "-i", str(path), "-t", "0.1", *video_args, *audio_args, "-threads", "2",
+            "-movflags", _FMP4_MOVFLAGS, "-f", "mp4", "-fs", str(_INIT_RENDER_BYTES), "pipe:1",
+        ]
+        return command, _INIT_RENDER_BYTES
+    pre_seek = max(0.0, start - 10.0)
+    seek_start = max(0.0, start - 0.0005)
+    seek_end = max(seek_start + 0.001, start + length - 0.0005)
+    movflags = f"{_FMP4_MOVFLAGS}+frag_discont" if start > 0 else _FMP4_MOVFLAGS
+    command = [
+        "ffmpeg", "-nostdin", "-v", "error", *options, "-threads", "2",
+        "-ss", f"{pre_seek:.6f}", "-copyts", "-i", str(path),
+    ]
+    if start > 0:
+        command.extend(["-ss", f"{seek_start:.6f}"])
+    command.extend([
+        "-to", f"{seek_end:.6f}", *video_args, *audio_args, "-threads", "2",
+        "-avoid_negative_ts", "disabled", "-output_ts_offset", f"{start:.6f}",
+        "-movflags", movflags, "-f", "mp4", "-fs", str(_DIRECT_RENDER_BYTES), "pipe:1",
+    ])
+    return command, _DIRECT_RENDER_BYTES
+
+
+def render(path: Path | AbstractContextManager[str], start: float, mode: str, hdr: bool = False, length: float = SEGMENT_SECONDS,
+           burn: BurnTrack | None = None, *, remote: Optional[StorageDirectory] = None,
+           disconnect: Future[None] | None = None, video_codec: str | None = None,
+           copy_audio: bool = False, audio_index: int | None = None) -> bytes:
     """
     限并发、时长和输出大小，按需生成单张预览或独立媒体分片。
 
-    :param path: 已校验的原始视频
+    :param path: 已校验的原始视频或绑定单个授权媒体的回环输入
     :param start: 服务端核对过的起始秒数
     :param mode: 预览或受支持的转换档位
     :param length: 当前分片时长
     :param hdr: 是否需要映射到标准动态范围
     :param burn: 需要合成到画面的已授权字幕
     :param remote: SMB 来源，仅允许固定时间轴的视频重编码
+    :param disconnect: 当前请求断连时停止无人使用的转码
+    :param video_codec: fMP4 直通时的源视频编码名
+    :param copy_audio: fMP4 直通时是否直接复制默认 AAC 音轨
+    :param audio_index: fMP4 直通时默认音轨的流序号
     :return: 本次请求的数据
     """
+    if not isinstance(path, Path):
+        if mode not in ("480", "720") or burn:
+            raise ValueError("远程输入不支持当前转换档位")
+        # 外部服务器的临时授权流不具备稳定的文件版本，仅供当前请求使用。
+        return _render_process(path, start, mode, hdr, length, None, MediaRender(disconnect))
     if remote:
         if mode not in ("480", "720") or burn:
             raise ValueError("共享文件不支持当前转换档位")
-        return _render_process(path, start, mode, hdr, length, burn, remote)
+        revision = _share_revision(remote, remote.get(path))
+        if revision is None:
+            return _render_process(smb_input(remote, path), start, mode, hdr, length, None, MediaRender(disconnect))
+
+        def render_shared(job: MediaRender) -> bytes:
+            """
+            仅在确实需要转码时打开共享文件，复核版本后才交付缓存和等待者。
+
+            :param job: 共享当前输出的转码任务
+            :return: 本次请求的固定时间轴分片
+            """
+            data = _render_process(smb_input(remote, path), start, mode, hdr, length, None, job)
+            if _share_revision(remote, remote.get(path)) != revision:
+                raise OSError("共享文件已变化")
+            return data
+
+        return _rendered_media.segment((path, revision, start, mode, hdr, length, None), render_shared, disconnect)
     stamp = _stamp(path.stat())
     caption = (burn.path, burn.index, burn.bitmap, _stamp(burn.path.stat())) if burn else None
-    return _rendered_media.run((path, stamp, start, mode, hdr, length, caption),
-                               lambda: _render_process(path, start, mode, hdr, length, burn, None))
+    direct = ((video_codec or "").lower(), copy_audio, audio_index) if mode in ("fmp4", "fmp4_init") else None
+    return _rendered_media.segment(
+        (path, stamp, start, mode, hdr, length, caption, direct),
+        lambda job: _render_process(
+            path, start, mode, hdr, length, burn, job,
+            video_codec=video_codec, copy_audio=copy_audio, audio_index=audio_index,
+        ),
+        disconnect,
+    )
 
 
-def _render_process(path: Path, start: float, mode: str, hdr: bool, length: float,
-                    burn: BurnTrack | None, remote: StorageDirectory | None) -> bytes:
+def _render_process(path: Path | AbstractContextManager[str], start: float, mode: str, hdr: bool,
+                    length: float, burn: BurnTrack | None, job: MediaRender, *,
+                    video_codec: str | None = None, copy_audio: bool = False,
+                    audio_index: int | None = None) -> bytes:
     """
     对已授权输入执行限并发、限时和限制输出大小的单次渲染。
+
+    :param path: 已授权的源文件或临时回环输入
+    :param start: 本次转码的起始秒数
+    :param mode: 预览或转码档位
+    :param hdr: 是否转换动态范围
+    :param length: 本片时长秒数
+    :param burn: 需要合成的字幕轨
+    :param job: 本片共享的转码进程及断连状态
+    :param video_codec: fMP4 直通时的源视频编码名
+    :param copy_audio: fMP4 直通时是否直接复制默认音轨
+    :param audio_index: fMP4 直通时默认音轨的流序号
+    :return: 生成的完整分片或预览图
     """
-    command = ["ffmpeg", "-nostdin", "-v", "error", *(_SMB_INPUT if remote else _INPUT), "-threads", "2",
-               "-ss", str(start), "-i", str(path)]
-    if mode == "preview":
-        command.extend(["-frames:v", "1", "-vf", "scale=320:-2", "-f", "image2pipe", "-vcodec", "mjpeg"])
+    job.check()
+    options = _INPUT if isinstance(path, Path) else _LOOPBACK_INPUT
+    fmp4_mode = mode in ("fmp4", "fmp4_init")
+    if fmp4_mode:
+        if not isinstance(path, Path):
+            raise ValueError("远程输入不支持当前转换档位")
+        command, byte_limit = _fmp4_command(path, options, start, length, mode, video_codec, copy_audio, audio_index)
     else:
-        command.extend(["-t", str(length), *_video_options(mode, hdr, start, burn), "-map", "0:a:0?", "-threads", "2"])
-        command.extend(["-c:a", "copy"] if mode == "remux" else ["-c:a", "aac", "-ac", "2", "-b:a", "192k"])
-        command.extend(["-avoid_negative_ts", "disabled", "-output_ts_offset", str(start), "-f", "mpegts"])
-    command.extend(["-fs", str(_RENDER_BYTES), "pipe:1"])
+        byte_limit = _RENDER_BYTES
+        command = ["ffmpeg", "-nostdin", "-v", "error", *options, "-threads", "2",
+                   "-ss", str(start), "-i", str(path)]
+        if mode == "preview":
+            command.extend(["-frames:v", "1", "-vf", "scale=320:-2", "-f", "image2pipe", "-vcodec", "mjpeg"])
+        else:
+            command.extend(["-t", str(length), *_video_options(mode, hdr, start, burn), "-map", "0:a:0?", "-threads", "2"])
+            command.extend(["-c:a", "copy"] if mode == "remux" else ["-c:a", "aac", "-ac", "2", "-b:a", "192k"])
+            command.extend(["-avoid_negative_ts", "disabled", "-output_ts_offset", str(start), "-f", "mpegts"])
+        command.extend(["-fs", str(byte_limit), "pipe:1"])
     with _process_slot(_RENDER_SLOTS), ExitStack() as stack:
+        job.check()
         directory = None
-        if remote:
-            command[command.index("-i") + 1] = stack.enter_context(smb_input(remote, path))
-        if burn and not burn.bitmap:
+        if not isinstance(path, Path):
+            command[command.index("-i") + 1] = stack.enter_context(path)
+        if burn and not burn.bitmap and not fmp4_mode:
             stat = burn.path.stat()
             captions = _captions(burn.path, burn.index, stat.st_mtime_ns, stat.st_size)
             directory = stack.enter_context(TemporaryDirectory(prefix="mp-captions-"))
             (Path(directory) / "captions.ass").write_bytes(captions)
-        data = subprocess.run(command, cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              check=True, timeout=_RENDER_TIMEOUT).stdout
-    if len(data) >= _RENDER_BYTES:
+        data = job.run(command, directory, _RENDER_TIMEOUT)
+    if len(data) >= byte_limit:
         raise ValueError("分片超过大小限制")
+    if fmp4_mode:
+        init_data, segment_data = _split_fmp4_boxes(data)
+        payload = init_data if mode == "fmp4_init" else segment_data
+        if not payload:
+            raise ValueError("分段 MP4 输出为空")
+        return payload
     return data

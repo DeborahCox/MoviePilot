@@ -11,6 +11,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.adapters.web.security import access
+from app.api.dependencies.auth import get_auth_service
 from app.api.endpoints import mediaserver as endpoint
 from app.chain.download.existence import DownloadExistenceOwner
 from app.schemas.mediaserver import ExistMediaInfo, MediaServerPlayItem
@@ -34,8 +36,25 @@ def _user(name="alice", super_user=False):
 def _client(monkeypatch, userinfo, configs=None):
     app = FastAPI()
     app.include_router(endpoint.router, prefix="/mediaserver")
-    app.dependency_overrides[endpoint.verify_token] = lambda: userinfo
-    app.dependency_overrides[endpoint.verify_resource_token] = lambda: userinfo
+    principal = SimpleNamespace(
+        sub=userinfo.sub,
+        username=userinfo.username,
+        is_active=True,
+        is_superuser=bool(userinfo.super_user),
+        permissions={"library": True},
+    )
+    for dependency in (
+        endpoint.require_library,
+        endpoint.require_library_image,
+        endpoint.require_library_stream,
+    ):
+        app.dependency_overrides[dependency] = lambda: userinfo
+    app.dependency_overrides[access.verify_token] = lambda: userinfo
+    app.dependency_overrides[access.verify_resource_token] = lambda: userinfo
+    app.dependency_overrides[access.verify_media_stream_token] = lambda: userinfo
+    app.dependency_overrides[get_auth_service] = lambda: SimpleNamespace(
+        get_user_by_id=lambda _user_id: principal
+    )
     monkeypatch.setattr(
         endpoint, "get_mediaserver_configs", lambda: _configs() if configs is None else configs
     )

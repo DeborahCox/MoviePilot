@@ -108,19 +108,19 @@ class SearchPlanOwner(_SearchOwnerBase):
         if keyword:
             keywords = [keyword]
         else:
-            # 去重去空，但要保持顺序
+            # 附加信息获取失败时别名可能未经排序，截断前优先保留各标题字段。
             keywords = list(
                 dict.fromkeys(
                     [
                         k
                         for k in [
                             mediainfo.title,
-                            *(mediainfo.names or []),
                             mediainfo.original_title,
                             mediainfo.en_title,
                             mediainfo.hk_title,
                             mediainfo.tw_title,
                             mediainfo.sg_title,
+                            *(mediainfo.names or []),
                         ]
                         if k
                     ]

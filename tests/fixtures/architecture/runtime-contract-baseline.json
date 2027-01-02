@@ -7901,7 +7901,10 @@
       "execution": "sync_or_async",
       "family": "metadata",
       "input_contract": "MetadataImageRequest",
-      "optional_parameters": [],
+      "optional_parameters": [
+        "artwork_preferences",
+        "preferred_artwork"
+      ],
       "plugin_short_circuit": true,
       "public_to_plugins": true,
       "required_parameters": [
@@ -9624,7 +9627,7 @@
     }
   },
   "run_module": {
-    "call_count": 274,
+    "call_count": 275,
     "dynamic_call_count": 1,
     "dynamic_calls": [
       {
@@ -10800,7 +10803,7 @@
         },
         {
           "caller": "app.chain.scraping",
-          "count": 1,
+          "count": 2,
           "mode": "sync"
         }
       ],
@@ -12188,6 +12191,58 @@
         "kind": "import",
         "name": "PluginNotificationType",
         "target": "app.schemas.message.PluginNotificationType"
+      }
+    ],
+    "app.sdk.playback": [
+      {
+        "kind": "import",
+        "name": "PlaybackContext",
+        "target": "app.application.playbackcontrol.PlaybackContext"
+      },
+      {
+        "kind": "import",
+        "name": "PlaybackDecision",
+        "target": "app.application.playbackcontrol.PlaybackDecision"
+      },
+      {
+        "kind": "import",
+        "name": "PlaybackEvent",
+        "target": "app.application.playbackcontrol.PlaybackEvent"
+      },
+      {
+        "kind": "import",
+        "name": "PlaybackRequest",
+        "target": "app.application.playbackcontrol.PlaybackRequest"
+      },
+      {
+        "kind": "import",
+        "name": "PlaybackSnapshot",
+        "target": "app.application.playbackcontrol.PlaybackSnapshot"
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "configure_policy",
+        "target": ""
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "list_active_sessions",
+        "target": ""
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "playback_events",
+        "target": ""
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "suspend_policy",
+        "target": ""
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "terminate_session",
+        "target": ""
       }
     ],
     "app.sdk.queries": [

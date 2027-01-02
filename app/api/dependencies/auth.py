@@ -9,7 +9,7 @@ from fastapi import Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app.adapters.web.security.access import verify_resource_token, verify_token
+from app.adapters.web.security.access import verify_media_stream_token, verify_resource_token, verify_token
 from app.api.context import get_async_session, get_host_runtime, get_sync_session
 from app.application.security.auth import (
     AuthConfigRepository,
@@ -223,6 +223,75 @@ def get_current_dashboard_system_viewer(current_user: Any = Depends(get_current_
     return _ensure_dashboard_permission(current_user, "dashboard.system")
 
 
+def _ensure_dashboard_feature_or_web_operation(
+    current_user: Any,
+    feature: str | None,
+    *operation_ids: str,
+) -> Any:
+    """
+    同时认可仪表盘功能权限与受控业务操作权限的并集校验。
+
+    先按 dashboard 分类及功能级权限判定，未满足时再按操作权限复核，
+    使成员统计、整理历史和下载信息在具备对应业务权限时仍可访问。
+
+    :param current_user: 当前已认证激活用户
+    :param feature: 仪表盘功能级权限键
+    :param operation_ids: 允许访问该接口的受控操作 ID
+    :return: 通过任一授权路径的当前用户
+    """
+    if has_web_permission(
+        bool(getattr(current_user, "is_superuser", False)),
+        getattr(current_user, "permissions", None),
+        "dashboard",
+        feature,
+    ):
+        return current_user
+    if not getattr(current_user, "authorization_id", None) and any(
+        is_web_operation_allowed(current_user, operation_id) for operation_id in operation_ids
+    ):
+        return current_user
+    raise HTTPException(status_code=403, detail="用户权限不足")
+
+
+def get_current_dashboard_statistic_viewer(
+    current_user: Any = Depends(get_current_active_user),
+) -> Any:
+    """
+    返回可查看媒体数量统计的激活用户。
+
+    具备仪表盘媒体概览权限或媒体库浏览操作权限时可访问。
+    """
+    return _ensure_dashboard_feature_or_web_operation(
+        current_user, "dashboard.media", "library.browse"
+    )
+
+
+def get_current_dashboard_downloader_viewer(
+    current_user: Any = Depends(get_current_active_user),
+) -> Any:
+    """
+    返回可查看下载器信息的激活用户。
+
+    具备仪表盘资源概览权限或下载管理操作权限时可访问。
+    """
+    return _ensure_dashboard_feature_or_web_operation(
+        current_user, "dashboard.runtime", "download.manage"
+    )
+
+
+def get_current_dashboard_transfer_viewer(
+    current_user: Any = Depends(get_current_active_user),
+) -> Any:
+    """
+    返回可查看文件整理统计的激活用户。
+
+    具备仪表盘最近整理权限或整理历史操作权限时可访问。
+    """
+    return _ensure_dashboard_feature_or_web_operation(
+        current_user, "dashboard.recentImports", "transfer.history"
+    )
+
+
 def agent_access_allowed(current_user: Any) -> bool:
     """
     判断当前主体是否允许使用 AI 助手。
@@ -361,17 +430,18 @@ def require_web_operation_async(operation_id: str) -> Callable[..., Any]:
     return check
 
 
-def require_operation_token(*operation_ids: str, resource: bool = False) -> Callable[..., _SchemaTokenPayload]:
+def require_operation_token(*operation_ids: str, resource: bool = False, stream: bool = False) -> Callable[..., _SchemaTokenPayload]:
     """
-    校验操作权限并保留令牌中的身份归属，流式请求只接受资源 Cookie。
+    校验操作权限并保留令牌中的身份归属，媒体流沿用专用的双凭据校验。
 
     :param operation_ids: 当前固定路由允许的受控操作；同一路由承载多个操作时任一满足即可
     :param resource: 是否使用资源令牌而非普通访问令牌
+    :param stream: 是否按媒体流规则验证 Bearer 或资源 Cookie
     :return: 使用独立短会话读取实时权限的依赖，避免搜索流长期占用数据库连接
     """
     if not operation_ids:
         raise ValueError("至少需要一个受控操作")
-    verify = verify_resource_token if resource else verify_token
+    verify = verify_media_stream_token if stream else verify_resource_token if resource else verify_token
 
     def check(
         token: _SchemaTokenPayload = Depends(verify),
