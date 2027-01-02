@@ -121,6 +121,31 @@ def blocked_site(manual_owner, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_manual_search_keeps_original_and_english_titles_on_supplement_failure(manual_owner, monkeypatch):
+    """
+    附加信息失败时，原名和英文名仍应进入前三个关键词，英文站点替换中文名后仅查询一次英文名。
+    """
+    owner, calls, _ = manual_owner
+    sites = [{"id": 1, "name": "A"}, {"id": 2, "name": "B", "language": "en"}]
+    monkeypatch.setattr(owner, "_sync_indexers", lambda _ids, *, media_type: sites)
+    monkeypatch.setattr(owner, "_runtime_config", replace(owner.runtime_config, search_multiple_name=True))
+    monkeypatch.setattr(owner, "_runtime_config_provider", None)
+    monkeypatch.setattr("app.chain.search.plan.get_chain_runtime_config_snapshot",
+                        lambda: SimpleNamespace(max_search_name_limit=3))
+    media = MediaInfo(media_source=MediaSource.TMDB, media_id="1", tmdb_id=1, type=MediaType.TV,
+                      title="剧名", original_title="ドラマ", en_title="Show", names=["别名一", "别名二"])
+    recognizer = manual_module.MediaChain()
+    monkeypatch.setattr(recognizer, "async_recognize_media", AsyncMock(return_value=media))
+    monkeypatch.setattr(recognizer, "async_run_module", AsyncMock(side_effect=TimeoutError()))
+
+    await events(SearchManualOwner.events(
+        owner, params={"media_source": MediaSource.TMDB, "media_id": "1", "mtype": MediaType.TV},
+    ))
+
+    assert sorted(calls) == [(1, "Show", 0), (1, "ドラマ", 0), (1, "剧名", 0), (2, "Show", 0), (2, "ドラマ", 0)]
+
+
+@pytest.mark.asyncio
 async def test_media_search_mock_overrides_cached_instance_method(manual_owner, monkeypatch):
     """
     单例缓存了实例级原方法时，mock 仍覆盖该方法并隔离真实网络请求。

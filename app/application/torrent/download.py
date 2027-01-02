@@ -820,6 +820,69 @@ class TorrentHelper:
             await cache.pop(url, False)
 
     @staticmethod
+    def _explicit_identity_match(
+            mediainfo: MediaInfo,
+            torrent_meta: MetaBase,
+            torrent: TorrentInfo,
+    ) -> Optional[bool]:
+        """
+        核对资源显式携带的媒体身份与订阅目标是否一致。
+
+        标题显式标签与站点声明身份使用同一主身份比较；已有明确反证时不能再靠
+        同名标题兜底放行，避免同名动画与真人版串台。目标没有可比较编号时
+        返回 None，保留既有标题兜底；TMDB 数字 ID 不跨电影/电视剧类型比较。
+        :param mediainfo: 需要匹配的媒体信息
+        :param torrent_meta: 种子识别信息
+        :param torrent: 种子信息
+        :return: 身份一致返回 True，明确冲突返回 False，无可比较身份返回 None
+        """
+        media_identity = resolve_media_identity(media=mediainfo)
+        auxiliary_fields = {
+            MediaSource.TMDB: "tmdb_id",
+            MediaSource.IMDb: "imdb_id",
+            MediaSource.TVDB: "tvdb_id",
+            MediaSource.Douban: "douban_id",
+            MediaSource.Bangumi: "bangumi_id",
+            MediaSource.AniList: "anilist_id",
+        }
+        explicit_match = None
+        for identity in (
+                resolve_media_identity(media=torrent_meta),
+                resolve_media_identity(media=torrent),
+        ):
+            source, identity_id = identity
+            if source is None or not identity_id:
+                continue
+            if (
+                    source == MediaSource.TMDB
+                    and torrent_meta.type not in (None, MediaType.UNKNOWN)
+                    and mediainfo.type not in (None, MediaType.UNKNOWN)
+                    and torrent_meta.type != mediainfo.type
+            ):
+                continue
+            if source == media_identity[0]:
+                comparable_id = media_identity[1]
+            else:
+                comparable_id = getattr(mediainfo, auxiliary_fields.get(source, ""), None)
+            if comparable_id in (None, "", 0):
+                continue
+            if str(comparable_id) != str(identity_id):
+                logger.debug(
+                    f'{torrent.site_name} - {torrent.title} 显式媒体身份 '
+                    f'{source}:{identity_id} 与目标 {source}:{comparable_id} 不一致，已跳过'
+                )
+                return False
+            explicit_match = identity
+        if explicit_match:
+            logger.info(
+                f'{mediainfo.title} 通过词表指定媒体身份 '
+                f'{explicit_match[0]}:{explicit_match[1]} 匹配到资源：'
+                f'{torrent.site_name} - {torrent.title}'
+            )
+            return True
+        return None
+
+    @staticmethod
     def match_torrent(
             mediainfo: MediaInfo,
             torrent_meta: MetaBase,
@@ -838,16 +901,13 @@ class TorrentHelper:
         :param season_episodes: 本次明确请求的季集号，可扩展默认季内集数上限；空集列表不扩展
         :return: 资源按显式媒体身份或名称、年份及季集范围匹配时返回 True
         """
-        # 显式标题标签与识别结果使用同一主身份比较。
-        torrent_identity = resolve_media_identity(media=torrent_meta)
-        media_identity = resolve_media_identity(media=mediainfo)
-        if all(torrent_identity) and torrent_identity == media_identity:
-            logger.info(
-                f'{mediainfo.title} 通过词表指定媒体身份 '
-                f'{torrent_identity[0]}:{torrent_identity[1]} 匹配到资源：'
-                f'{torrent.site_name} - {torrent.title}'
-            )
-            return True
+        explicit_verdict = TorrentHelper._explicit_identity_match(
+            mediainfo=mediainfo,
+            torrent_meta=torrent_meta,
+            torrent=torrent,
+        )
+        if explicit_verdict is not None:
+            return explicit_verdict
         media_titles = {
             text_tools.normalize_upper(mediainfo.title),
             text_tools.normalize_upper(mediainfo.original_title)
